@@ -29,6 +29,7 @@ from IO.bbox_engine import (
     normalize_bbox_label,
 )
 from IO.feedback_engine import FeedbackPublisher, format_feedback_text
+from EMS_Vision.detection_filter import dedupe_detections
 
 SERVER_BASE_URL = "http://localhost:8000"
 DETR_ENDPOINT = "/infer/detr"
@@ -303,7 +304,12 @@ class VideoMLClient(QThread):
                 detr_started = time.monotonic()
                 try:
                     detr = self._post(session, detr_url, image_bytes)
-                    self._detections = detr.get("detections", [])
+                    # Drop duplicate/low-confidence boxes once, for both the
+                    # GUI preview and the glasses (see detection_filter).
+                    self._detections = dedupe_detections(
+                        detr.get("detections", []),
+                        min_score=BBOX_CONFIDENCE_THRESHOLD,
+                    )
                     self._bbox_boxes = self._build_bbox_boxes(self._detections, frame.shape)
                     det_strs = [
                         f"{normalize_bbox_label(d.get('label', '?')) or '?'} "
