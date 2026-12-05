@@ -1,9 +1,14 @@
 import asyncio
+import collections
+import errno
+import fcntl
 import json
 import logging
 import os
 import random
+import select
 import socket
+import threading
 import time
 import wave
 
@@ -56,6 +61,19 @@ PIPE_AUDIO_PATH = os.environ.get("PIPE_AUDIO_PATH", "").strip()
 PIPE_AUDIO_ML_PATH = os.environ.get("PIPE_AUDIO_ML_PATH", "").strip()
 PIPE_VIDEO_WIDTH = int(os.environ.get("PIPE_VIDEO_WIDTH", "480") or "480")
 PIPE_VIDEO_HEIGHT = int(os.environ.get("PIPE_VIDEO_HEIGHT", "270") or "270")
+# Per-update data-channel logs are very chatty (10 Hz); they flow through the
+# GUI's stdout pipe, and a full pipe would block this server's event loop.
+VERBOSE_LOGS = os.environ.get("EMS_TRACE", "0") == "1"
+# Writer-thread queue depths (drop-oldest). Video: keep only the freshest
+# frames. Audio: ~2 s of 20 ms packets to ride out short consumer hiccups.
+VIDEO_PIPE_MAX_FRAMES = 2
+AUDIO_PIPE_MAX_PACKETS = 100
+# Kernel FIFO sizes (default is 64 KB). Video: room for one 480x270 BGR frame
+# (388,804 B incl. header) so it lands in one write without buffering a
+# backlog of stale frames. Audio: ~8 s of 16 kHz s16 mono.
+VIDEO_PIPE_SIZE_BYTES = 512 * 1024
+AUDIO_PIPE_SIZE_BYTES = 256 * 1024
+WRITER_STATS_INTERVAL_SECONDS = 10.0
 
 
 def get_lan_ip():
@@ -91,75 +109,126 @@ def print_connection_info():
         qr.print_ascii(invert=True)
 
 
-class LengthPrefixedPipeWriter:
-    def __init__(self, *paths):
-        self.paths = [path for path in paths if path]
-        self.handles = []
+F_SETPIPE_SZ = getattr(fcntl, "F_SETPIPE_SZ", 1031)  # Linux; constant missing on py<3.10
 
-    @property
-    def enabled(self):
-        return bool(self.paths)
 
-    def open(self):
-        if self.handles:
-            return
-        for path in self.paths:
-            self.handles.append(open(path, "wb", buffering=0))
-            logging.info("Opened pipe writer: %s", path)
+class ThreadedPipeWriter:
+    """
+    Write to a named pipe from a dedicated thread so the asyncio event loop
+    (which also services aiortc's RTP/RTCP sockets) never blocks on a slow or
+    absent FIFO reader.
 
-    def write(self, payload):
-        if not self.enabled:
-            return
-        if not self.handles:
-            self.open()
+    - submit() never blocks: items go into a bounded deque; when it is full
+      the OLDEST item is dropped (freshness beats completeness for live media).
+    - The FIFO is opened/written with O_NONBLOCK + select(), so the thread can
+      always be stopped, even when no reader ever shows up.
+    - A packet is never split: once a payload starts writing it is finished
+      (or abandoned only if the reader disconnects, after which we reopen and
+      resume on a packet boundary).
+    - `transform` (optional) runs in the writer thread, keeping CPU work such
+      as colorspace conversion/resizing off the event loop.
+    """
 
-        packet = len(payload).to_bytes(4, "big") + payload
-        for handle in self.handles:
-            handle.write(packet)
-            handle.flush()
+    def __init__(self, path, name, max_items, length_prefixed, pipe_size=None, transform=None):
+        self.path = path
+        self.name = name
+        self.length_prefixed = length_prefixed
+        self.pipe_size = pipe_size
+        self.transform = transform
+        self._items = collections.deque(maxlen=max_items)
+        self._cond = threading.Condition()
+        self._stop = threading.Event()
+        self._fd = None
+        self.submitted = 0
+        self.written = 0
+        self.dropped = 0
+        self._thread = threading.Thread(target=self._run, name=f"pipe-writer-{name}", daemon=True)
+        self._thread.start()
 
-    def close(self):
-        while self.handles:
-            handle = self.handles.pop()
+    def submit(self, item):
+        with self._cond:
+            if len(self._items) == self._items.maxlen:
+                self.dropped += 1  # deque(maxlen) evicts the oldest on append
+            self._items.append(item)
+            self.submitted += 1
+            self._cond.notify()
+
+    def close(self, timeout=2.0):
+        self._stop.set()
+        with self._cond:
+            self._cond.notify_all()
+        self._thread.join(timeout=timeout)
+        logging.info(
+            "Pipe writer %s closed: submitted=%s written=%s dropped=%s",
+            self.name, self.submitted, self.written, self.dropped,
+        )
+
+    # ---- writer thread ----
+    def _open(self):
+        while not self._stop.is_set():
             try:
-                handle.close()
-            except Exception:
-                pass
+                fd = os.open(self.path, os.O_WRONLY | os.O_NONBLOCK)
+            except OSError as exc:
+                if exc.errno in (errno.ENXIO, errno.ENOENT):  # no reader yet / not created yet
+                    self._stop.wait(0.1)
+                    continue
+                raise
+            if self.pipe_size:
+                try:
+                    fcntl.fcntl(fd, F_SETPIPE_SZ, self.pipe_size)
+                except OSError as exc:
+                    logging.info("Could not resize pipe %s: %s", self.path, exc)
+            logging.info("Opened pipe writer %s: %s", self.name, self.path)
+            return fd
+        return None
 
-
-class RawPipeWriter:
-    def __init__(self, *paths):
-        self.paths = [path for path in paths if path]
-        self.handles = []
-
-    @property
-    def enabled(self):
-        return bool(self.paths)
-
-    def open(self):
-        if self.handles:
-            return
-        for path in self.paths:
-            self.handles.append(open(path, "wb", buffering=0))
-            logging.info("Opened raw pipe writer: %s", path)
-
-    def write(self, payload):
-        if not self.enabled:
-            return
-        if not self.handles:
-            self.open()
-
-        for handle in self.handles:
-            handle.write(payload)
-            handle.flush()
-
-    def close(self):
-        while self.handles:
-            handle = self.handles.pop()
+    def _close_fd(self):
+        if self._fd is not None:
             try:
-                handle.close()
-            except Exception:
+                os.close(self._fd)
+            except OSError:
                 pass
+            self._fd = None
+
+    def _write_all(self, data):
+        """Returns True when fully written, False if stopped or reader went away."""
+        view = memoryview(data)
+        while view and not self._stop.is_set():
+            try:
+                n = os.write(self._fd, view)
+                view = view[n:]
+            except BlockingIOError:
+                select.select([], [self._fd], [], 0.1)
+            except (BrokenPipeError, OSError) as exc:
+                logging.info("Pipe reader for %s went away (%s); reopening", self.name, exc)
+                self._close_fd()
+                return False
+        return not view
+
+    def _run(self):
+        try:
+            while not self._stop.is_set():
+                with self._cond:
+                    while not self._items and not self._stop.is_set():
+                        self._cond.wait(0.5)
+                    if self._stop.is_set():
+                        break
+                    item = self._items.popleft()
+
+                payload = self.transform(item) if self.transform else item
+                if self.length_prefixed:
+                    payload = len(payload).to_bytes(4, "big") + payload
+
+                if self._fd is None:
+                    self._fd = self._open()
+                    if self._fd is None:
+                        break
+                if self._write_all(payload):
+                    self.written += 1
+        except Exception as exc:
+            logging.warning("Pipe writer %s stopped with error: %s", self.name, exc)
+        finally:
+            self._close_fd()
 
 
 def _has_video_pipe_output():
@@ -192,10 +261,46 @@ def configure_video_receiver(pc):
     )
 
 
+def _video_frame_to_pipe_bytes(frame):
+    """Runs in the video writer thread: one-step scale + YUV->BGR via swscale."""
+    small = frame.reformat(
+        width=PIPE_VIDEO_WIDTH,
+        height=PIPE_VIDEO_HEIGHT,
+        format="bgr24",
+        interpolation="AREA",
+    )
+    return small.to_ndarray().tobytes()
+
+
+def _log_writer_stats(writers, state):
+    now = time.monotonic()
+    if now - state["last"] < WRITER_STATS_INTERVAL_SECONDS:
+        return
+    state["last"] = now
+    for w in writers:
+        logging.info(
+            "Pipe writer %s: submitted=%s written=%s dropped=%s",
+            w.name, w.submitted, w.written, w.dropped,
+        )
+
+
 async def mirror_video_to_pipes(track):
+    """
+    Pull decoded frames off the WebRTC track as fast as they arrive and hand
+    them to a writer thread. Nothing in this coroutine blocks, so the event
+    loop keeps servicing RTP for both tracks even if the FIFO reader stalls.
+    """
     logging.info("Video pipe output enabled")
-    writer = LengthPrefixedPipeWriter(PIPE_VIDEO_PATH)
-    frames_mirrored = 0
+    writer = ThreadedPipeWriter(
+        PIPE_VIDEO_PATH,
+        name="video",
+        max_items=VIDEO_PIPE_MAX_FRAMES,
+        length_prefixed=True,
+        pipe_size=VIDEO_PIPE_SIZE_BYTES,
+        transform=_video_frame_to_pipe_bytes,
+    )
+    stats_state = {"last": time.monotonic()}
+    frames_received = 0
     video_idle = False
     try:
         while True:
@@ -209,26 +314,20 @@ async def mirror_video_to_pipes(track):
             if video_idle:
                 logging.info("WebRTC video track resumed")
                 video_idle = False
-            image = frame.to_ndarray(format="bgr24")
-            frames_mirrored += 1
+            frames_received += 1
 
             if DISPLAY_VIDEO:
-                cv2.imshow("Server View", image)
+                # Debug-only local preview (the GUI launches with DISPLAY_VIDEO=0).
+                cv2.imshow("Server View", frame.to_ndarray(format="bgr24"))
                 if cv2.waitKey(1) & 0xFF == ord("q"):
                     break
 
-            resized = cv2.resize(
-                image,
-                (PIPE_VIDEO_WIDTH, PIPE_VIDEO_HEIGHT),
-                interpolation=cv2.INTER_AREA,
-            )
-            writer.write(resized.tobytes())
-            if frames_mirrored % 120 == 0:
-                logging.info("Mirrored %s video frames to pipe", frames_mirrored)
+            writer.submit(frame)
+            _log_writer_stats([writer], stats_state)
     except Exception as exc:
         logging.info("Video pipe output stopped: %s", exc)
     finally:
-        writer.close()
+        await asyncio.get_running_loop().run_in_executor(None, writer.close)
         if DISPLAY_VIDEO:
             cv2.destroyAllWindows()
 
@@ -242,9 +341,21 @@ async def mirror_audio_to_pipes(track):
         await consume_audio(track)
         return
 
-    playback_writer = LengthPrefixedPipeWriter(PIPE_AUDIO_PATH)
-    ml_writer = RawPipeWriter(PIPE_AUDIO_ML_PATH)
+    writers = []
+    if PIPE_AUDIO_PATH:
+        writers.append(ThreadedPipeWriter(
+            PIPE_AUDIO_PATH, name="audio-playback",
+            max_items=AUDIO_PIPE_MAX_PACKETS, length_prefixed=True,
+            pipe_size=AUDIO_PIPE_SIZE_BYTES,
+        ))
+    if PIPE_AUDIO_ML_PATH:
+        writers.append(ThreadedPipeWriter(
+            PIPE_AUDIO_ML_PATH, name="audio-ml",
+            max_items=AUDIO_PIPE_MAX_PACKETS, length_prefixed=False,
+            pipe_size=AUDIO_PIPE_SIZE_BYTES,
+        ))
     resampler = av.AudioResampler(format="s16", layout="mono", rate=16000)
+    stats_state = {"last": time.monotonic()}
 
     try:
         while True:
@@ -259,13 +370,15 @@ async def mirror_audio_to_pipes(track):
                 pcm = np.ascontiguousarray(resampled.to_ndarray().reshape(-1), dtype=np.int16)
                 if pcm.size:
                     payload = pcm.tobytes()
-                    playback_writer.write(payload)
-                    ml_writer.write(payload)
+                    for writer in writers:
+                        writer.submit(payload)
+            _log_writer_stats(writers, stats_state)
     except Exception as exc:
         logging.info("Audio pipe output stopped: %s", exc)
     finally:
-        playback_writer.close()
-        ml_writer.close()
+        loop = asyncio.get_running_loop()
+        for writer in writers:
+            await loop.run_in_executor(None, writer.close)
 
 
 async def handle_video_track(track):
@@ -793,14 +906,15 @@ async def send_bbox_updates(channel):
             if payload is None:
                 continue
 
-            logging.info(
-                "BBox broker produced update for channel=%s version=%s "
-                "frame_id=%s boxes=%s",
-                channel.label,
-                last_version,
-                payload.get("frameId"),
-                len(payload.get("boxes", [])),
-            )
+            if VERBOSE_LOGS:
+                logging.info(
+                    "BBox broker produced update for channel=%s version=%s "
+                    "frame_id=%s boxes=%s",
+                    channel.label,
+                    last_version,
+                    payload.get("frameId"),
+                    len(payload.get("boxes", [])),
+                )
             channel.send(json.dumps(payload))
     except Exception as exc:
         logging.info(f"DataChannel sender stopped: {exc}")
