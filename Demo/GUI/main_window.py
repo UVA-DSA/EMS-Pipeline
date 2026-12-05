@@ -21,8 +21,6 @@ from PyQt5.QtWidgets import QApplication, QPushButton, QLineEdit
 from PyQt5.QtGui import QIcon
 from PyQt5 import QtCore
 from PyQt5.QtCore import Qt, pyqtSlot
-from PyQt5.QtMultimediaWidgets import QVideoWidget
-from PyQt5.QtMultimedia import QMediaPlayer
 from PyQt5.QtWidgets import  QWidget, QLabel, QApplication
 from PyQt5.QtGui import QImage, QPixmap, QGuiApplication
 import PyQt5.QtWidgets,PyQt5.QtCore
@@ -62,6 +60,9 @@ from IO.feedback_engine import reset_feedback_engine
 
 from EMS_Vision.video_ml_client import VideoMLClient
 
+from GUI import theme
+from GUI.widgets import Card, CurrentPageStack, StatusPill, VideoView
+
 chunkdata = []
 
 datacollection = False
@@ -88,14 +89,23 @@ data_path = str(demo_path("data_collection_folder", dt_string)) + "/"
 
 class MainWindow(QWidget):
 
+    # Data sources: (key used by the logic, label shown in the dropdown)
+    DATA_SOURCES = (
+        ("simulator", "Simulator"),
+        ("smartglass", "Smart Glasses"),
+        ("local files", "Local Files"),
+    )
+    SIDEBAR_WIDTH = 320
+    TEXT_PANE_MAX_LINES = 2000
+
     def __init__(self, width, height):
         super(MainWindow, self).__init__()
 
         self.VideoMLProcess = None
 
         # Fields
-        self.width = width
-        self.height = height
+        self.screen_width = width
+        self.screen_height = height
         self.SpeechThread = None
         self.CognitiveSystemThread = None
         self.EMSAgentThread = None
@@ -108,6 +118,7 @@ class MainWindow(QWidget):
         self.nonFinalText = ""
 
         self.ip_address = get_local_ipv4()
+        self.internet_available = False
 
         self.VideoThread = None
         self.VideoProcess = None
@@ -134,332 +145,30 @@ class MainWindow(QWidget):
             "port": pipeline_config.smartglass_port or 8889,
         }
 
-
         #whisper
-
         self.WhisperSubprocess = None
 
-        # Set geometry of the window
         self.setWindowTitle('CognitiveEMS Demo')
         self.setWindowIcon(QIcon(str(demo_path("Images", "Logos", "UVA.png"))))
-        self.setGeometry(int(width * .065), int(height * .070),
-                         int(width * .9), int(height * .9))
-        self.Grid_Layout = QGridLayout(self)
-
-        # Add disabled buttons to the of GUI to ensure spacing
-        R3 = QPushButton(".\n.\n")
-        R3.setFont(QFont("Monospace"))
-        R3.setEnabled(False)
-        R3.setStyleSheet("background-color:transparent;border:0;")
-        #self.Grid_Layout.addWidget(R3, 3, 3, 1, 1)
-
-        R6 = QPushButton(".\n.\n")
-        R6.setFont(QFont("Monospace"))
-        R6.setEnabled(False)
-        R6.setStyleSheet("background-color:transparent;border:0;")
-        #self.Grid_Layout.addWidget(R6, 6, 3, 1, 1)
-
-        R8 = QPushButton(".\n" * int(self.height/100))
-        R8.setFont(QFont("Monospace"))
-        R8.setEnabled(False)
-        R8.setStyleSheet("background-color:transparent;border:0;")
-
-        C0 = QPushButton("................................")
-        C0.setFont(QFont("Monospace"))
-        C0.setEnabled(False)
-        self.Grid_Layout.addWidget(C0, 13, 0, 1, 1)
-
-        C1 = QPushButton("................................")
-        C1.setFont(QFont("Monospace"))
-        C1.setEnabled(False)
-        self.Grid_Layout.addWidget(C1, 13, 1, 1, 1)
-
-        C2 = QPushButton(
-            "....................................................................")
-        C2.setFont(QFont("Monospace"))
-        C2.setEnabled(False)
-        self.Grid_Layout.addWidget(C2, 13, 2, 1, 2)
-
-        # Create main title
-        self.MainLabel = QLabel(self)
-        self.MainLabel.setText('<font size="6"><b>CognitiveEMS</b></font>')
-        self.Grid_Layout.addWidget(self.MainLabel, 0, 0, 1, 1)
-
-        # Data Panel: To hold save state and generate form buttons
-        self.DataPanel = QWidget()
-        self.DataPanelGridLayout = QGridLayout(self.DataPanel)
-        self.Grid_Layout.addWidget(self.DataPanel, 0, 2, 1, 2)
-
-        # Create a save state button in the panel
-        self.SaveButton = QPushButton('Save State', self)
-        self.SaveButton.clicked.connect(self.SaveButtonClick)
-        self.DataPanelGridLayout.addWidget(self.SaveButton, 0, 0, 1, 1)
-
-        # Create a generate form button in the panel
-        self.GenerateFormButton = QPushButton('Generate Form', self)
-        #self.GenerateFormButton.clicked.connect(self.GenerateFormButtonClick)
-        self.DataPanelGridLayout.addWidget(self.GenerateFormButton, 0, 1, 1, 1)
-
-        # Create label and textbox for speech
-        self.SpeechLabel = QLabel()
-        self.SpeechLabel.setText("<b>Speech Recognition</b>")
-        self.Grid_Layout.addWidget(self.SpeechLabel, 1, 0, 1, 1)
-
-        self.SpeechSubLabel = QLabel()
-        self.SpeechSubLabel.setText("(Transcript)")
-        self.Grid_Layout.addWidget(self.SpeechSubLabel, 2, 0, 1, 1)
-
-        self.SpeechBox = QTextEdit()
-        self.SpeechBox.setReadOnly(True)
-        # self.SpeechBox.setFont(Box_Font)
-        self.SpeechBox.setOverwriteMode(True)
-        self.SpeechBox.ensureCursorVisible()
-        self.Grid_Layout.addWidget(self.SpeechBox, 3, 0, 2, 1)
-
-
-
-        #Create label and media player for videos- - added 3/21/2022
-        self.player = QMediaPlayer(None, QMediaPlayer.VideoSurface)
-        self.video = QVideoWidget()
-
-
-        self.Box = QVBoxLayout()
-        self.Grid_Layout.addLayout(self.Box, 5, 1, 4, 1)
-
-        # Create label and textbox for Vision Information
-        self.VisionInformationLabel = QLabel()
-        # self.VisionInformationLabel.move(50,50)
-        self.VisionInformationLabel.setText("<b>Vision Information</b>")
-        self.Box.addWidget(self.VisionInformationLabel) #7,1,1,1
-
-        self.VisionInformation = QTextEdit() #QLineEdit()
-        self.VisionInformation.setReadOnly(True)
-        # self.VisionInformation.setFont(Box_Font)
-        self.Box.addWidget(self.VisionInformation) #8,1,1,1
-
-        # self.Box.setMargin(0)
-        self.Box.setSpacing(0)
-        self.Box.setContentsMargins(0,0,0,0)
-        self.Box.addStretch()
-        # self.Box.sizePolicy.setHorizontalStretch(1)
-        # Create label and textbox for Smartwatch
-        self.Box2 = QVBoxLayout()
-        self.Grid_Layout.addLayout(self.Box2, 2, 1, 2, 1)
-
-        self.SmartwatchLabel = QLabel()
-        self.SmartwatchLabel.setText("<b>Smartwatch Activity</b>")
-        self.Box2.addWidget(self.SmartwatchLabel) #5,1,1,1
-
-        self.Smartwatch = QTextEdit() #QLineEdit()
-        self.Smartwatch.setReadOnly(True)
-        self.Smartwatch.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        # self.VisionInformation.setFont(Box_Font)
-        self.Box2.addWidget(self.Smartwatch) # 6, 1, 1, 1
-        self.Box2.addStretch()
-        # self.Box2.sizePolicy.setHorizontalStretch(1)
-
-        self.VideoSubLabel = QLabel()
-        self.VideoSubLabel.setText("<b>Video Content<b>") #setGeometry(100,100,100,100)
-        self.Grid_Layout.addWidget(self.VideoSubLabel, 5, 0, 1, 1)
-
-        self.video = QLabel(self)
-
-        self.Grid_Layout.addWidget(self.video, 6, 0, 3, 1)
-
-        VIDEO_WIDTH = 640
-        VIDEO_HEIGHT = 480
-        self.video.setGeometry(QtCore.QRect(0, 0, VIDEO_WIDTH, VIDEO_HEIGHT))
-
-        # Thread for internet check
-        # Initialize the internet check thread
-        self.internet_check_thread = InternetCheckThread()
-        self.internet_check_thread.internet_status_signal.connect(self.update_internet_status)
-        self.internet_check_thread.start()
-
-
-        #self.feedback_client = Feedback.FeedbackClient()
-        #self.feedback_client.start()
-
-
-
-
-
-
-        # ==== Start the EMS Agent - Xueren ==== #
-        # print("EMSAgent Thread Started")
-        # self.EMSAgentThread = EMSTinyBERTSystem.EMSAgentInference(self,EMSAgentSpeechToNLPQueue, FeedbackQueue)
-        # self.EMSAgentThread.start()
-        # self.EMSAgentThread = StoppableThread(
-        #     # target=EMSAgenSystem.EMSAgentSystem, args=(self, EMSAgentSpeechToNLPQueue, FeedbackQueue, data_path, protocolStream))
-        #     target=EMSTinyBERTSystem.EMSTinyBERTSystem, args=(self, EMSAgentSpeechToNLPQueue, FeedbackQueue))
-        # self.EMSAgentThread.start()
-
-
-        # th2 = ThreadAudio(self)
-        # th2.start()
-
-        # Control Panel: To hold combo box, radio, start, stop, and reset buttons
-        self.ControlPanel = QWidget()
-        self.ControlPanelGridLayout = QGridLayout(self.ControlPanel)
-        self.Grid_Layout.addWidget(self.ControlPanel, 9, 0, 1, 2)
-
-
-
-        self.DataSourceBox = QComboBox()
-
-        self.DataSourceBox.addItems(["simulator", "smartglass", "local files"])
-
-        self.ControlPanelGridLayout.addWidget(self.DataSourceBox, 0, 0, 1, 1)
-
-        # Modality Selection Group
-        self.ModalityGroupBox = QGroupBox("Select Modalities")
-        self.ModalityLayout = QHBoxLayout()
-
-        self.VideoCheckBox = QCheckBox("Video")
-        self.VideoCheckBox.setChecked(True)
-        self.ModalityLayout.addWidget(self.VideoCheckBox)
-
-        self.VideoMLCheckBox = QCheckBox("Video ML")
-        self.VideoMLCheckBox.setChecked(False)
-        self.ModalityLayout.addWidget(self.VideoMLCheckBox)
-
-        self.AudioCheckBox = QCheckBox("Audio")
-        self.AudioCheckBox.setChecked(True)
-        self.ModalityLayout.addWidget(self.AudioCheckBox)
-
-        self.AudioMLCheckBox = QCheckBox("Audio ML")
-        self.AudioMLCheckBox.setChecked(True)
-        self.ModalityLayout.addWidget(self.AudioMLCheckBox)
-
-        self.SmartWatchCheckBox = QCheckBox("Smart Watch")
-        self.SmartWatchCheckBox.setChecked(True)
-        self.ModalityLayout.addWidget(self.SmartWatchCheckBox)
-
-        self.SmartWatchMLCheckBox = QCheckBox("Smart Watch ML")
-        self.SmartWatchMLCheckBox.setChecked(False)
-        self.ModalityLayout.addWidget(self.SmartWatchMLCheckBox)
-
-        self.ModalityGroupBox.setLayout(self.ModalityLayout)
-        self.ControlPanelGridLayout.addWidget(self.ModalityGroupBox, 2, 0, 1, 3)
-
-        # Data Source Configuration Container
-        self.ConfigGroupBox = QGroupBox("Data Source Configuration")
-        self.ConfigLayout = QVBoxLayout()
-        self.ConfigGroupBox.setLayout(self.ConfigLayout)
-        config_group_policy = self.ConfigGroupBox.sizePolicy()
-        config_group_policy.setRetainSizeWhenHidden(False)
-        self.ConfigGroupBox.setSizePolicy(config_group_policy)
-        self.ControlPanelGridLayout.addWidget(self.ConfigGroupBox, 3, 0, 1, 3)
-
-        # Connect data source change to update configuration options
-        self.DataSourceBox.currentTextChanged.connect(self.UpdateDataSourceConfig)
-
-        # Initialize with default configuration
-        self.UpdateDataSourceConfig(self.DataSourceBox.currentText())
-
-        # Radio Buttons Google or Other ML Model
-        self.GoogleSpeechRadioButton = QRadioButton("Google Speech Cloud Model", self)
-        self.GoogleSpeechRadioButton.setEnabled(True)
-        self.GoogleSpeechRadioButton.setChecked(False)
-        self.GoogleSpeechRadioButton.toggled.connect(self.on_speech_mode_changed)
-        self.ControlPanelGridLayout.addWidget(
-            self.GoogleSpeechRadioButton, 0, 1, 1, 1)
-
-        self.MLSpeechRadioButton = QRadioButton("OpenAI Whisper Local Model", self)
-        self.MLSpeechRadioButton.setEnabled(True)
-        self.MLSpeechRadioButton.setChecked(True)
-        self.MLSpeechRadioButton.toggled.connect(self.on_speech_mode_changed)
-        self.ControlPanelGridLayout.addWidget(
-            self.MLSpeechRadioButton, 0, 2, 1, 1)
-
-        # Create a start button in the Control Panel
-        self.StartButton = QPushButton('Start', self)
-        self.StartButton.clicked.connect(self.StartButtonClick)
-        self.ControlPanelGridLayout.addWidget(self.StartButton, 1, 0, 1, 1)
-
-        # Create a stop button in the Control Panel
-        self.StopButton = QPushButton('Stop', self)
-        self.StopButton.clicked.connect(self.StopButtonClick)
-        self.ControlPanelGridLayout.addWidget(self.StopButton, 1, 1, 1, 1)
-        self.StopButton.setEnabled(False)
-
-
-        # VU Meter Panel
-        self.VUMeterPanel = QWidget()
-        self.VUMeterPanelGridLayout = QGridLayout(self.VUMeterPanel)
-        self.Grid_Layout.addWidget(self.VUMeterPanel, 10, 0, 1, 2)
-
-        # Add Microphone Logo to the VU Meter Panel
-        self.MicPictureBox = QLabel(self)
-        self.MicPictureBox.setPixmap(QPixmap(str(demo_path("Images", "Logos", "mic2.png"))))
-        self.VUMeterPanelGridLayout.addWidget(self.MicPictureBox, 0, 0, 1, 1)
-
-        # Add the VU Meter progress bar to VU Meter Panel
-        self.VUMeter = QProgressBar()
-        self.VUMeter.setMaximum(100)
-        self.VUMeter.setValue(0)
-        self.VUMeter.setTextVisible(False)
-        self.VUMeterPanelGridLayout.addWidget(self.VUMeter, 0, 1, 1, 1)
-
-        # Create label and textbox for Concept Extraction
-        # self.ConceptExtractionLabel = QLabel()
-        # self.ConceptExtractionLabel.setText("<b>Concept Extraction</b>")
-        # self.Grid_Layout.addWidget(self.ConceptExtractionLabel, 1, 1, 1, 1)
-
-        # self.ConceptExtractionSubLabel = QLabel()
-        # self.ConceptExtractionSubLabel.setText(
-        #     "(Concept, Presence, Value, Confidence)")
-        # self.Grid_Layout.addWidget(self.ConceptExtractionSubLabel, 2, 1, 1, 1)
-
-        # self.ConceptExtraction = QTextEdit()
-        # self.ConceptExtraction.setReadOnly(True)
-        # # self.ConceptExtraction.setFont(Box_Font)
-        # self.Grid_Layout.addWidget(self.ConceptExtraction, 3, 1, 2, 1)
-
-
-        # Add label, textbox for protcol name
-        self.ProtcolLabel = QLabel()
-        self.ProtcolLabel.setText("<b>Suggested EMS Protocols</b>")
-        self.Grid_Layout.addWidget(self.ProtcolLabel, 1, 2, 1, 2)
-
-        self.ProtcolSubLabel = QLabel()
-        self.ProtcolSubLabel.setText("(Protocol, Confidence)")
-        self.Grid_Layout.addWidget(self.ProtcolSubLabel, 2, 2, 1, 2)
-
-        self.ProtocolBox = QTextEdit()
-        self.ProtocolBox.setReadOnly(True)
-        self.Grid_Layout.addWidget(self.ProtocolBox, 3, 2, 1, 2)
-
-        # Create label and textbox for interventions
-        self.InterventionLabel = QLabel()
-        self.InterventionLabel.setText("<b>Suggested Interventions</b>")
-        self.Grid_Layout.addWidget(self.InterventionLabel, 5, 2, 1, 2)
-
-        self.InterventionSubLabel = QLabel()
-        self.InterventionSubLabel.setText("(Intervention, Confidence)")
-        self.Grid_Layout.addWidget(self.InterventionSubLabel, 6, 2, 1, 2)
-
-        self.InterventionBox = QTextEdit()
-        self.InterventionBox.setReadOnly(True)
-        # self.InterventionBox.setFont(Box_Font)
-        self.Grid_Layout.addWidget(self.InterventionBox, 7, 2, 1, 2)
-
-        self.Box3 = QVBoxLayout()
-        self.Grid_Layout.addLayout(self.Box3, 8, 2, 1, 1)
-
-        # Create label and textbox for messages
-        self.MsgBoxLabel = QLabel()
-        self.MsgBoxLabel.setText("<b>System Messages Log</b>")
-        self.Box3.addWidget(self.MsgBoxLabel)#, 7, 2, 1, 2)
-        # self.MsgBoxLabel.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-
-        self.MsgBox = QTextEdit()
-        self.MsgBox.setReadOnly(True)
-        self.MsgBox.setFont(QFont("Monospace"))
-        # self.MsgBox.setLineWrapMode(QTextEdit.NoWrap)
-        # self.MsgBox.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.Box3.addWidget(self.MsgBox)#, 8, 2, 1, 2)
-        # self.Grid_Layout.setRowStretch(7, 0)
+        self.setMinimumSize(1024, 600)
+        self._set_initial_geometry()
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 10, 14, 14)
+        root.setSpacing(10)
+        root.addLayout(self._build_header())
+
+        self.MainSplitter = QSplitter(Qt.Horizontal)
+        self.MainSplitter.setChildrenCollapsible(False)
+        self.MainSplitter.setHandleWidth(10)
+        self.MainSplitter.addWidget(self._build_sidebar())
+        self.MainSplitter.addWidget(self._build_center_column())
+        self.MainSplitter.addWidget(self._build_right_column())
+        self.MainSplitter.setStretchFactor(0, 0)
+        self.MainSplitter.setStretchFactor(1, 1)
+        self.MainSplitter.setStretchFactor(2, 0)
+        root.addWidget(self.MainSplitter, 1)
+        self._apply_initial_splitter_sizes()
 
         # Populate the Message Box with welcome message
         system_info_path = etc_path("System_Info.txt")
@@ -468,44 +177,460 @@ class MainWindow(QWidget):
             self.MsgBox.setText(system_info_text)
         self.UpdateMsgBox(["Ready to start speech recognition!"])
 
+        # Full screen toggle
+        QShortcut(QKeySequence(Qt.Key_F11), self, self._toggle_fullscreen)
+        QShortcut(QKeySequence(Qt.Key_Escape), self, self._leave_fullscreen)
 
-        self.IpAddressLabel = QLabel("IP: " + self.ip_address)
-        self.IpAddressLabel.setFont(QFont("Monospace", 12))
-        self.Box3.addWidget(self.IpAddressLabel)  # Add this below the system log text box in the layout
+        # Show the config page for the default source and sync audio playback
+        self.UpdateDataSourceConfig(self._current_source())
+        self._update_smartwatch_visibility()
 
-        self.InternetAvailLabel = QLabel("")
-        self.InternetAvailLabel.setFont(QFont("Arial", 22))
-        # if(self.internet_avail):
-        #     self.InternetAvailLabel.setStyleSheet("color: green; font-weight: bold; ")
-        # else:
-        #     self.InternetAvailLabel.setStyleSheet("color: red; font-weight: bold; ")
-        self.Box3.addWidget(self.InternetAvailLabel)  # Add this below the system log text box in the layout
+        # Thread for internet check
+        self.internet_check_thread = InternetCheckThread()
+        self.internet_check_thread.internet_status_signal.connect(self.update_internet_status)
+        self.internet_check_thread.start()
 
-        # Add Link Lab Logo
-        self.PictureBox = QLabel()
-        self.PictureBox.setPixmap(QPixmap(str(demo_path("Images", "Logos", "LinkLabLogo.png"))))
-        self.PictureBox.setAlignment(Qt.AlignCenter)
-        self.Grid_Layout.addWidget(self.PictureBox, 10, 2, 1, 2)
-
-        # self.Grid_Layout.addStretch()
-        # self.Grid_Layout.setRowStretch(self.Grid_Layout.rowCount(), 2)
-        # self.Grid_Layout.setColumnStretch(self.Grid_Layout.columnCount(), 2)
-        vspacer = PyQt5.QtWidgets.QSpacerItem(
-            PyQt5.QtWidgets.QSizePolicy.Minimum, PyQt5.QtWidgets.QSizePolicy.Expanding)
-        self.Grid_Layout.addItem(vspacer, 11, 0, 1, -1)
-
-        hspacer = PyQt5.QtWidgets.QSpacerItem(
-            PyQt5.QtWidgets.QSizePolicy.Expanding, PyQt5.QtWidgets.QSizePolicy.Minimum)
-        self.Grid_Layout.addItem(hspacer, 0, 2, -1, 1)
-
-        # self.Grid_Layout.setSpacing(0)
-        # self.Grid_Layout.setContentsMargins(0, 0, 0, 0)
-        import threading
         threading.Thread(
             target=VideoMLClient.warmup_static,
             daemon=True
         ).start()
         self.start_video_audio_imu_processes()
+
+    # ================================================================== Layout ==================================================================
+    def _set_initial_geometry(self):
+        """Size for the non-maximised state: 90% of the available screen area."""
+        screen = QApplication.primaryScreen()
+        if screen is None:
+            return
+        avail = screen.availableGeometry()
+        w = max(self.minimumWidth(), int(avail.width() * 0.9))
+        h = max(self.minimumHeight(), int(avail.height() * 0.9))
+        self.setGeometry(
+            avail.x() + (avail.width() - w) // 2,
+            avail.y() + (avail.height() - h) // 2,
+            w,
+            h,
+        )
+
+    def _apply_initial_splitter_sizes(self):
+        total = max(self.width() - 28, 1000)
+        right = max(320, int(total * 0.24))
+        center = max(400, total - self.SIDEBAR_WIDTH - right)
+        self.MainSplitter.setSizes([self.SIDEBAR_WIDTH, center, right])
+
+    @staticmethod
+    def _logo(path, height):
+        label = QLabel()
+        pixmap = QPixmap(str(path))
+        if not pixmap.isNull():
+            label.setPixmap(pixmap.scaledToHeight(height, Qt.SmoothTransformation))
+        label.setAlignment(Qt.AlignCenter)
+        return label
+
+    def _build_header(self):
+        header = QHBoxLayout()
+        header.setSpacing(10)
+
+        self.MainLabel = QLabel('CognitiveEMS')
+        self.MainLabel.setObjectName("AppTitle")
+        header.addWidget(self.MainLabel)
+        header.addSpacing(8)
+
+        self.RunStatusLabel = StatusPill("Idle", "neutral")
+        self.RunStatusLabel.setToolTip("Pipeline state")
+        header.addWidget(self.RunStatusLabel)
+        self.InternetAvailLabel = StatusPill("Checking internet…", "neutral")
+        self.InternetAvailLabel.setToolTip("Internet connectivity (needed for Google Speech)")
+        header.addWidget(self.InternetAvailLabel)
+        self.IpAddressLabel = StatusPill("IP " + str(self.ip_address), "neutral")
+        self.IpAddressLabel.setToolTip("Local IP address of this machine")
+        self.IpAddressLabel.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        header.addWidget(self.IpAddressLabel)
+
+        header.addStretch(1)
+
+        self.SaveButton = QPushButton('Save State', self)
+        self.SaveButton.clicked.connect(self.SaveButtonClick)
+        header.addWidget(self.SaveButton)
+        self.GenerateFormButton = QPushButton('Generate Form', self)
+        #self.GenerateFormButton.clicked.connect(self.GenerateFormButtonClick)
+        header.addWidget(self.GenerateFormButton)
+        header.addSpacing(14)
+
+        self.PictureBox = self._logo(demo_path("Images", "Logos", "LinkLabLogo.png"), 30)
+        header.addWidget(self.PictureBox)
+        header.addSpacing(6)
+        self.UVALogoBox = self._logo(demo_path("Images", "Logos", "UVA.png"), 38)
+        header.addWidget(self.UVALogoBox)
+        return header
+
+    def _build_sidebar(self):
+        self.ControlPanel = QWidget()
+        self.ControlPanel.setObjectName("SidebarContents")
+        side = QVBoxLayout(self.ControlPanel)
+        side.setContentsMargins(0, 0, 4, 0)
+        side.setSpacing(10)
+
+        # ---- data source ----
+        source_card = Card("Data Source")
+        self.DataSourceBox = QComboBox()
+        for key, label in self.DATA_SOURCES:
+            self.DataSourceBox.addItem(label, key)
+        self.DataSourceBox.currentIndexChanged.connect(
+            lambda _index: self.UpdateDataSourceConfig(self._current_source())
+        )
+        source_card.addWidget(self.DataSourceBox)
+
+        self.ConfigGroupBox = QGroupBox()
+        self.ConfigGroupBox.setObjectName("FlatGroup")
+        config_layout = QVBoxLayout(self.ConfigGroupBox)
+        config_layout.setContentsMargins(0, 0, 0, 0)
+        self.ConfigStack = CurrentPageStack()
+        self._config_pages = {
+            "simulator": self._build_simulator_page(),
+            "smartglass": self._build_smartglass_page(),
+            "local files": self._build_local_files_page(),
+        }
+        for page in self._config_pages.values():
+            self.ConfigStack.addWidget(page)
+        config_layout.addWidget(self.ConfigStack)
+        source_card.addWidget(self.ConfigGroupBox)
+        side.addWidget(source_card)
+
+        # ---- speech model ----
+        speech_card = Card("Speech Recognition")
+        self.GoogleSpeechRadioButton = QRadioButton("Google Speech (Cloud)", self)
+        self.GoogleSpeechRadioButton.setEnabled(True)
+        self.GoogleSpeechRadioButton.setChecked(False)
+        self.GoogleSpeechRadioButton.toggled.connect(self.on_speech_mode_changed)
+        speech_card.addWidget(self.GoogleSpeechRadioButton)
+
+        self.MLSpeechRadioButton = QRadioButton("OpenAI Whisper (Local)", self)
+        self.MLSpeechRadioButton.setEnabled(True)
+        self.MLSpeechRadioButton.setChecked(True)
+        self.MLSpeechRadioButton.toggled.connect(self.on_speech_mode_changed)
+        speech_card.addWidget(self.MLSpeechRadioButton)
+
+        vu_row = QHBoxLayout()
+        vu_row.setSpacing(8)
+        self.MicPictureBox = self._logo(demo_path("Images", "Logos", "mic2.png"), 18)
+        self.MicPictureBox.setToolTip("Microphone level")
+        vu_row.addWidget(self.MicPictureBox)
+        self.VUMeter = QProgressBar()
+        self.VUMeter.setMaximum(100)
+        self.VUMeter.setValue(0)
+        self.VUMeter.setTextVisible(False)
+        self.VUMeter.setToolTip("Microphone level")
+        vu_row.addWidget(self.VUMeter, 1)
+        speech_card.addLayout(vu_row)
+        side.addWidget(speech_card)
+
+        # ---- modalities ----
+        modality_card = Card("Modalities")
+        self.ModalityGroupBox = QGroupBox()
+        self.ModalityGroupBox.setObjectName("FlatGroup")
+        grid = QGridLayout(self.ModalityGroupBox)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(6)
+        for col, text in ((1, "Stream"), (2, "ML")):
+            head = QLabel(text)
+            head.setObjectName("FieldHint")
+            head.setAlignment(Qt.AlignCenter)
+            grid.addWidget(head, 0, col)
+
+        def modality_row(row, name, stream_checked, ml_checked):
+            grid.addWidget(QLabel(name), row, 0)
+            stream_box = QCheckBox()
+            stream_box.setChecked(stream_checked)
+            stream_box.setToolTip(f"{name}: stream")
+            ml_box = QCheckBox()
+            ml_box.setChecked(ml_checked)
+            ml_box.setToolTip(f"{name}: run ML")
+            grid.addWidget(stream_box, row, 1, Qt.AlignCenter)
+            grid.addWidget(ml_box, row, 2, Qt.AlignCenter)
+            return stream_box, ml_box
+
+        self.VideoCheckBox, self.VideoMLCheckBox = modality_row(1, "Video", True, False)
+        self.AudioCheckBox, self.AudioMLCheckBox = modality_row(2, "Audio", True, True)
+        self.SmartWatchCheckBox, self.SmartWatchMLCheckBox = modality_row(3, "Smartwatch", True, False)
+        grid.setColumnStretch(0, 1)
+        self.SmartWatchCheckBox.toggled.connect(self._update_smartwatch_visibility)
+        self.SmartWatchMLCheckBox.toggled.connect(self._update_smartwatch_visibility)
+        modality_card.addWidget(self.ModalityGroupBox)
+        side.addWidget(modality_card)
+
+        # ---- start / stop ----
+        run_row = QHBoxLayout()
+        run_row.setSpacing(8)
+        self.StartButton = QPushButton('Start', self)
+        self.StartButton.setObjectName("PrimaryButton")
+        self.StartButton.setMinimumHeight(36)
+        self.StartButton.clicked.connect(self.StartButtonClick)
+        run_row.addWidget(self.StartButton)
+
+        self.StopButton = QPushButton('Stop', self)
+        self.StopButton.setObjectName("DangerButton")
+        self.StopButton.setMinimumHeight(36)
+        self.StopButton.clicked.connect(self.StopButtonClick)
+        self.StopButton.setEnabled(False)
+        run_row.addWidget(self.StopButton)
+        side.addLayout(run_row)
+
+        side.addStretch(1)
+
+        self.SidebarScroll = QScrollArea()
+        self.SidebarScroll.setObjectName("Sidebar")
+        self.SidebarScroll.setWidgetResizable(True)
+        self.SidebarScroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.SidebarScroll.setFrameShape(QFrame.NoFrame)
+        self.SidebarScroll.setWidget(self.ControlPanel)
+        self.SidebarScroll.setMinimumWidth(280)
+        self.SidebarScroll.setMaximumWidth(420)
+        return self.SidebarScroll
+
+    @staticmethod
+    def _form():
+        form = QFormLayout()
+        form.setContentsMargins(0, 4, 0, 0)
+        form.setHorizontalSpacing(10)
+        form.setVerticalSpacing(8)
+        form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        return form
+
+    @staticmethod
+    def _resolution_row(width_box, height_box):
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        row.addWidget(width_box, 1)
+        times = QLabel("×")
+        times.setObjectName("FieldHint")
+        row.addWidget(times)
+        row.addWidget(height_box, 1)
+        return row
+
+    def _build_simulator_page(self):
+        page = QWidget()
+        form = self._form()
+        page.setLayout(form)
+
+        self.WidthSpinBox = QSpinBox()
+        self.WidthSpinBox.setRange(320, 3840)
+        self.WidthSpinBox.setValue(self.simulator_config["width"])
+        self.HeightSpinBox = QSpinBox()
+        self.HeightSpinBox.setRange(240, 2160)
+        self.HeightSpinBox.setValue(self.simulator_config["height"])
+        form.addRow("Resolution", self._resolution_row(self.WidthSpinBox, self.HeightSpinBox))
+
+        self.IPAddressLineEdit = QLineEdit()
+        self.IPAddressLineEdit.setText(self.simulator_config["ip"])
+        self.IPAddressLineEdit.setPlaceholderText("e.g., 192.168.1.100")
+        form.addRow("IP Address", self.IPAddressLineEdit)
+
+        self.PortSpinBox = QSpinBox()
+        self.PortSpinBox.setRange(1024, 65535)
+        self.PortSpinBox.setValue(self.simulator_config["port"])
+        form.addRow("Port", self.PortSpinBox)
+        return page
+
+    def _build_smartglass_page(self):
+        page = QWidget()
+        form = self._form()
+        page.setLayout(form)
+
+        self.SmartglassListenLabel = QLabel()
+        self.SmartglassListenLabel.setObjectName("FieldValue")
+        form.addRow("Server", self.SmartglassListenLabel)
+
+        self.SmartglassUrlLabel = QLabel()
+        self.SmartglassUrlLabel.setObjectName("FieldValue")
+        self.SmartglassUrlLabel.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.SmartglassUrlLabel.setWordWrap(True)
+        form.addRow("Phone URL", self.SmartglassUrlLabel)
+
+        hint = QLabel("Press Start, then scan the QR code shown in the video panel.")
+        hint.setObjectName("FieldHint")
+        hint.setWordWrap(True)
+        form.addRow(hint)
+        self._refresh_smartglass_info()
+        return page
+
+    def _refresh_smartglass_info(self):
+        if not hasattr(self, "SmartglassUrlLabel"):
+            return
+        bind_host = self._smartglass_bind_host()
+        port = self._smartglass_port()
+        self.SmartglassListenLabel.setText(f"{bind_host}:{port}")
+        self.SmartglassUrlLabel.setText(self._build_smartglass_ws_url(bind_host, port))
+
+    def _build_local_files_page(self):
+        page = QWidget()
+        form = self._form()
+        page.setLayout(form)
+
+        def file_row(edit, slot):
+            row = QHBoxLayout()
+            row.setSpacing(6)
+            row.addWidget(edit, 1)
+            browse = QPushButton("Browse…")
+            browse.setObjectName("SmallButton")
+            browse.clicked.connect(slot)
+            row.addWidget(browse)
+            return row
+
+        self.LocalVideoPathEdit = QLineEdit()
+        self.LocalVideoPathEdit.setPlaceholderText("Select .mp4 file…")
+        form.addRow("Video", file_row(self.LocalVideoPathEdit, self._browse_local_video))
+
+        self.LocalCSVPathEdit = QLineEdit()
+        self.LocalCSVPathEdit.setPlaceholderText("Select .csv file…")
+        form.addRow("CSV", file_row(self.LocalCSVPathEdit, self._browse_local_csv))
+
+        self.LocalFPSSpinBox = QSpinBox()
+        self.LocalFPSSpinBox.setRange(1, 120)
+        self.LocalFPSSpinBox.setValue(30)
+        form.addRow("FPS", self.LocalFPSSpinBox)
+
+        self.LocalWidthSpinBox = QSpinBox()
+        self.LocalWidthSpinBox.setRange(320, 3840)
+        self.LocalWidthSpinBox.setValue(480)
+        self.LocalHeightSpinBox = QSpinBox()
+        self.LocalHeightSpinBox.setRange(240, 2160)
+        self.LocalHeightSpinBox.setValue(270)
+        form.addRow("Resolution", self._resolution_row(self.LocalWidthSpinBox, self.LocalHeightSpinBox))
+
+        self.LocalLoopCheckBox = QCheckBox("Loop playback")
+        self.LocalLoopCheckBox.setChecked(False)
+        form.addRow(self.LocalLoopCheckBox)
+        return page
+
+    def _text_pane(self, max_lines=None):
+        pane = QTextEdit()
+        pane.setReadOnly(True)
+        if max_lines:
+            pane.document().setMaximumBlockCount(max_lines)
+        pane.setMinimumHeight(60)
+        return pane
+
+    def _build_center_column(self):
+        # ---- video ----
+        video_card = Card("Video", "Live preview")
+        self.VideoSubLabel = video_card.title_label
+        self.video = VideoView()
+        self.video.resized.connect(self._on_video_view_resized)
+        video_card.addWidget(self.video, 1)
+
+        # ---- transcript ----
+        speech_card = Card("Transcript")
+        self.SpeechLabel = speech_card.title_label
+        self.SpeechSubLabel = speech_card.subtitle_label
+        self.SpeechBox = self._text_pane(self.TEXT_PANE_MAX_LINES)
+        speech_card.addWidget(self.SpeechBox, 1)
+
+        # ---- vision ----
+        vision_card = Card("Vision Information")
+        self.VisionInformationLabel = vision_card.title_label
+        self.VisionInformation = self._text_pane()
+        vision_card.addWidget(self.VisionInformation, 1)
+
+        # ---- smartwatch (collapses when neither smartwatch box is ticked) ----
+        self.SmartwatchCard = Card("Smartwatch Activity")
+        self.SmartwatchLabel = self.SmartwatchCard.title_label
+        self.Smartwatch = self._text_pane()
+        self.SmartwatchCard.addWidget(self.Smartwatch, 1)
+
+        self.InfoSplitter = QSplitter(Qt.Horizontal)
+        self.InfoSplitter.setChildrenCollapsible(False)
+        self.InfoSplitter.setHandleWidth(10)
+        self.InfoSplitter.addWidget(speech_card)
+        self.InfoSplitter.addWidget(vision_card)
+        self.InfoSplitter.addWidget(self.SmartwatchCard)
+        self.InfoSplitter.setStretchFactor(0, 3)
+        self.InfoSplitter.setStretchFactor(1, 2)
+        self.InfoSplitter.setStretchFactor(2, 2)
+
+        self.CenterSplitter = QSplitter(Qt.Vertical)
+        self.CenterSplitter.setChildrenCollapsible(False)
+        self.CenterSplitter.setHandleWidth(10)
+        self.CenterSplitter.addWidget(video_card)
+        self.CenterSplitter.addWidget(self.InfoSplitter)
+        self.CenterSplitter.setStretchFactor(0, 3)
+        self.CenterSplitter.setStretchFactor(1, 2)
+        self.CenterSplitter.setSizes([600, 360])
+        return self.CenterSplitter
+
+    def _build_right_column(self):
+        protocol_card = Card("Suggested EMS Protocols")
+        protocol_card.setToolTip("Protocol : confidence")
+        self.ProtcolLabel = protocol_card.title_label
+        self.ProtcolSubLabel = protocol_card.subtitle_label
+        self.ProtocolBox = self._text_pane()
+        protocol_card.addWidget(self.ProtocolBox, 1)
+
+        intervention_card = Card("Suggested Interventions")
+        self.InterventionLabel = intervention_card.title_label
+        self.InterventionSubLabel = intervention_card.subtitle_label
+        self.InterventionBox = self._text_pane()
+        intervention_card.addWidget(self.InterventionBox, 1)
+
+        log_card = Card("System Messages Log")
+        self.MsgBoxLabel = log_card.title_label
+        self.MsgBox = self._text_pane(self.TEXT_PANE_MAX_LINES)
+        self.MsgBox.setFont(theme.mono_font())
+        log_card.addWidget(self.MsgBox, 1)
+
+        self.RightSplitter = QSplitter(Qt.Vertical)
+        self.RightSplitter.setChildrenCollapsible(False)
+        self.RightSplitter.setHandleWidth(10)
+        self.RightSplitter.addWidget(protocol_card)
+        self.RightSplitter.addWidget(intervention_card)
+        self.RightSplitter.addWidget(log_card)
+        self.RightSplitter.setSizes([300, 260, 400])
+        self.RightSplitter.setMinimumWidth(300)
+        return self.RightSplitter
+
+    # ---- layout state helpers ----
+    def _current_source(self):
+        """Logic key of the selected data source ('simulator', 'smartglass', 'local files')."""
+        key = self.DataSourceBox.currentData()
+        return key if key else self.DataSourceBox.currentText().strip().lower()
+
+    def _normalize_source(self, source):
+        if source is None:
+            return self._current_source()
+        text = str(source).strip().lower()
+        for key, label in self.DATA_SOURCES:
+            if text in (key, label.lower()):
+                return key
+        return text
+
+    @pyqtSlot()
+    def _update_smartwatch_visibility(self):
+        show = self.SmartWatchCheckBox.isChecked() or self.SmartWatchMLCheckBox.isChecked()
+        if self.SmartwatchCard.isVisibleTo(self) != show:
+            self.SmartwatchCard.setVisible(show)
+
+    @pyqtSlot(int, int)
+    def _on_video_view_resized(self, width, height):
+        if self.VideoProcess is not None:
+            self.VideoProcess.set_display_size(width, height)
+
+    def _set_running(self, running):
+        if running:
+            self.RunStatusLabel.set_state("Running", "active")
+        else:
+            self.RunStatusLabel.set_state("Idle", "neutral")
+
+    def _toggle_fullscreen(self):
+        if self.isFullScreen():
+            self.showMaximized()
+        else:
+            self.showFullScreen()
+
+    def _leave_fullscreen(self):
+        if self.isFullScreen():
+            self.showMaximized()
 
     def start_video_audio_imu_processes(self):
         reset_bbox_engine()
@@ -516,6 +641,7 @@ class MainWindow(QWidget):
         # The live preview is driven by the display thread at the incoming frame
         # rate; VideoML only supplies the overlay (see _start_video_ml_client).
         self.VideoProcess.changePixmap.connect(self.setImage)
+        self.VideoProcess.set_display_size(self.video.width(), self.video.height())
         self.VideoProcess.changeVisInfo.connect(self.handle_message2)
         self.VideoProcess.start()
 
@@ -651,7 +777,7 @@ class MainWindow(QWidget):
         whenever a source is active, while still allowing ML-only toggles.
         """
         modalities = set()
-        source = self.DataSourceBox.currentText()
+        source = self._current_source()
 
         # if self.VideoCheckBox.isChecked():
         #     modalities.update({1, 4})
@@ -723,11 +849,10 @@ class MainWindow(QWidget):
 
             pixmap = QPixmap()
             pixmap.loadFromData(png_buffer.getvalue(), "PNG")
-            scaled = pixmap.scaled(640, 480, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-
+            # VideoView scales it to fit (integer factor, crisp modules).
             self.video.clear()
             self.video.setAlignment(Qt.AlignCenter)
-            self.video.setPixmap(scaled)
+            self.video.setPixmap(pixmap)
             self.showing_qr_code = True
         except Exception as exc:
             print(f"[GUI] Failed to render QR code: {exc}")
@@ -803,7 +928,7 @@ class MainWindow(QWidget):
     def on_whisper_ready(self):
         """Called when STT is ready without clobbering live video or QR content."""
         self.UpdateMsgBox(["Speech pipeline ready."])
-        if self.video.pixmap() is None and not self.showing_qr_code:
+        if not self.video.hasFrame() and not self.showing_qr_code:
             self.video.setText('<font size="10" color="green"><b>Ready!</b></font>')
             self.video.setAlignment(QtCore.Qt.AlignCenter)
 
@@ -844,132 +969,14 @@ class MainWindow(QWidget):
         use_google = self.GoogleSpeechRadioButton.isChecked()
         self._start_speech_manager(use_google)
 
-    def _clear_layout(self, layout):
-        """Recursively remove and delete all items from a layout."""
-        while layout.count():
-            item = layout.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.deleteLater()
-            elif item.layout() is not None:
-                self._clear_layout(item.layout())
-
-    def _cache_visible_source_config(self):
-        if not hasattr(self, "HeightSpinBox") or self.HeightSpinBox is None:
-            return
-
-        try:
-            self.simulator_config.update(
-                {
-                    "height": self.HeightSpinBox.value(),
-                    "width": self.WidthSpinBox.value(),
-                    "ip": self.IPAddressLineEdit.text().strip() or "127.0.0.1",
-                    "port": self.PortSpinBox.value(),
-                }
-            )
-        except RuntimeError:
-            pass
-
-    def _refresh_control_panel_layout(self):
-        self.ConfigGroupBox.updateGeometry()
-        self.ControlPanelGridLayout.invalidate()
-        self.ControlPanel.adjustSize()
-        self.ControlPanel.updateGeometry()
-        self.Grid_Layout.invalidate()
-        self.updateGeometry()
-        QApplication.processEvents(QtCore.QEventLoop.ExcludeUserInputEvents)
-
-    def UpdateDataSourceConfig(self, source):
-        """Update configuration options based on selected data source"""
-        self._cache_visible_source_config()
-        self._clear_layout(self.ConfigLayout)
-
-        show_config = source in ("simulator", "local files")
-        self.ConfigGroupBox.setVisible(show_config)
-
-        if source == "simulator":
-            # Simulator configuration
-            simLayout = QGridLayout()
-
-            simLayout.addWidget(QLabel("Height:"), 0, 0)
-            self.HeightSpinBox = QSpinBox()
-            self.HeightSpinBox.setRange(240, 2160)
-            self.HeightSpinBox.setValue(self.simulator_config["height"])
-            simLayout.addWidget(self.HeightSpinBox, 0, 1)
-
-            simLayout.addWidget(QLabel("Width:"), 1, 0)
-            self.WidthSpinBox = QSpinBox()
-            self.WidthSpinBox.setRange(320, 3840)
-            self.WidthSpinBox.setValue(self.simulator_config["width"])
-            simLayout.addWidget(self.WidthSpinBox, 1, 1)
-
-            simLayout.addWidget(QLabel("IP Address:"), 2, 0)
-            self.IPAddressLineEdit = QLineEdit()
-            self.IPAddressLineEdit.setText(self.simulator_config["ip"])
-            self.IPAddressLineEdit.setPlaceholderText("e.g., 192.168.1.100")
-            simLayout.addWidget(self.IPAddressLineEdit, 2, 1)
-
-            simLayout.addWidget(QLabel("Port:"), 3, 0)
-            self.PortSpinBox = QSpinBox()
-            self.PortSpinBox.setRange(1024, 65535)
-            self.PortSpinBox.setValue(self.simulator_config["port"])
-            simLayout.addWidget(self.PortSpinBox, 3, 1)
-
-            self.ConfigLayout.addLayout(simLayout)
-
-        elif source == "local files":
-            # Local file configuration
-            fileLayout = QGridLayout()
-
-            # Video file row
-            fileLayout.addWidget(QLabel("Video File (.mp4):"), 0, 0)
-            self.LocalVideoPathEdit = QLineEdit()
-            self.LocalVideoPathEdit.setPlaceholderText("Select .mp4 file...")
-            self.LocalVideoPathEdit.setMinimumWidth(300)
-            fileLayout.addWidget(self.LocalVideoPathEdit, 0, 1)
-            browseVideoBtn = QPushButton("Browse…")
-            browseVideoBtn.clicked.connect(self._browse_local_video)
-            fileLayout.addWidget(browseVideoBtn, 0, 2)
-
-            # CSV file row
-            fileLayout.addWidget(QLabel("CSV File:"), 1, 0)
-            self.LocalCSVPathEdit = QLineEdit()
-            self.LocalCSVPathEdit.setPlaceholderText("Select .csv file...")
-            self.LocalCSVPathEdit.setMinimumWidth(300)
-            fileLayout.addWidget(self.LocalCSVPathEdit, 1, 1)
-            browseCSVBtn = QPushButton("Browse…")
-            browseCSVBtn.clicked.connect(self._browse_local_csv)
-            fileLayout.addWidget(browseCSVBtn, 1, 2)
-
-            # FPS + resolution row
-            fileLayout.addWidget(QLabel("FPS:"), 2, 0)
-            self.LocalFPSSpinBox = QSpinBox()
-            self.LocalFPSSpinBox.setRange(1, 120)
-            self.LocalFPSSpinBox.setValue(30)
-            fileLayout.addWidget(self.LocalFPSSpinBox, 2, 1)
-
-            fileLayout.addWidget(QLabel("Width × Height:"), 3, 0)
-            resLayout = QHBoxLayout()
-            self.LocalWidthSpinBox = QSpinBox()
-            self.LocalWidthSpinBox.setRange(320, 3840)
-            self.LocalWidthSpinBox.setValue(480)
-            resLayout.addWidget(self.LocalWidthSpinBox)
-            resLayout.addWidget(QLabel("×"))
-            self.LocalHeightSpinBox = QSpinBox()
-            self.LocalHeightSpinBox.setRange(240, 2160)
-            self.LocalHeightSpinBox.setValue(270)
-            resLayout.addWidget(self.LocalHeightSpinBox)
-            resLayout.addStretch()
-            fileLayout.addLayout(resLayout, 3, 1)
-
-            # Loop checkbox
-            self.LocalLoopCheckBox = QCheckBox("Loop playback")
-            self.LocalLoopCheckBox.setChecked(False)
-            fileLayout.addWidget(self.LocalLoopCheckBox, 4, 0, 1, 3)
-
-            self.ConfigLayout.addLayout(fileLayout)
-
-        self._refresh_control_panel_layout()
+    def UpdateDataSourceConfig(self, source=None):
+        """Show the configuration page for the selected data source."""
+        source = self._normalize_source(source)
+        page = self._config_pages.get(source)
+        if page is not None and self.ConfigStack.currentWidget() is not page:
+            self.ConfigStack.setCurrentWidget(page)
+        if source == "smartglass":
+            self._refresh_smartglass_info()
         self._sync_audio_playback_process()
 
     # ---- helpers for local-file browse buttons ----------------------------
@@ -1004,7 +1011,7 @@ class MainWindow(QWidget):
         modalities = self._build_enabled_modalities()
 
         # Get data source and configuration
-        source = self.DataSourceBox.currentText()
+        source = self._current_source()
         config = {}
 
         if source == "simulator":
@@ -1023,7 +1030,7 @@ class MainWindow(QWidget):
                 self.StartButton.setEnabled(True)
                 self.StopButton.setEnabled(False)
                 self.DataSourceBox.setEnabled(True)
-                self.GoogleSpeechRadioButton.setEnabled(self.InternetAvailLabel.text() == "INTERNET AVAILABLE")
+                self.GoogleSpeechRadioButton.setEnabled(self.internet_available)
                 self.MLSpeechRadioButton.setEnabled(True)
                 self.srt_client = None
                 return
@@ -1036,7 +1043,7 @@ class MainWindow(QWidget):
                 self.StartButton.setEnabled(True)
                 self.StopButton.setEnabled(False)
                 self.DataSourceBox.setEnabled(True)
-                self.GoogleSpeechRadioButton.setEnabled(self.InternetAvailLabel.text() == "INTERNET AVAILABLE")
+                self.GoogleSpeechRadioButton.setEnabled(self.internet_available)
                 self.MLSpeechRadioButton.setEnabled(True)
                 return
 
@@ -1050,7 +1057,7 @@ class MainWindow(QWidget):
                 self.StartButton.setEnabled(True)
                 self.StopButton.setEnabled(False)
                 self.DataSourceBox.setEnabled(True)
-                self.GoogleSpeechRadioButton.setEnabled(self.InternetAvailLabel.text() == "INTERNET AVAILABLE")
+                self.GoogleSpeechRadioButton.setEnabled(self.internet_available)
                 self.MLSpeechRadioButton.setEnabled(True)
                 return
             if not csv_path:
@@ -1058,7 +1065,7 @@ class MainWindow(QWidget):
                 self.StartButton.setEnabled(True)
                 self.StopButton.setEnabled(False)
                 self.DataSourceBox.setEnabled(True)
-                self.GoogleSpeechRadioButton.setEnabled(self.InternetAvailLabel.text() == "INTERNET AVAILABLE")
+                self.GoogleSpeechRadioButton.setEnabled(self.internet_available)
                 self.MLSpeechRadioButton.setEnabled(True)
                 return
 
@@ -1085,12 +1092,12 @@ class MainWindow(QWidget):
                 self.StartButton.setEnabled(True)
                 self.StopButton.setEnabled(False)
                 self.DataSourceBox.setEnabled(True)
-                self.GoogleSpeechRadioButton.setEnabled(self.InternetAvailLabel.text() == "INTERNET AVAILABLE")
+                self.GoogleSpeechRadioButton.setEnabled(self.internet_available)
                 self.MLSpeechRadioButton.setEnabled(True)
                 self.srt_client = None
                 return
 
-        # Your start logic here
+        self._set_running(True)
         print(f"Modalities: {modalities}")
         print(f"Source: {source}")
         print(f"Config: {config}")
@@ -1101,7 +1108,7 @@ class MainWindow(QWidget):
     @pyqtSlot(QImage)
     def setImage(self, image):
         self.showing_qr_code = False
-        self.video.setPixmap(QPixmap.fromImage(image))
+        self.video.setImage(image)
 
     @pyqtSlot(str)
     def handle_message(self, message):
@@ -1111,49 +1118,36 @@ class MainWindow(QWidget):
     def handle_message2(self, message):
         self.VisionInformation.setText(message)
 
-    #video playing -- added 3/21/2022
-    def play(self):
-        print("hello")
-        if self.mediaPlayer.state() == QMediaPlayer.PlayingState:
-            self.mediaPlayer.pause()
-        if self.mediaPlayer.state() == QMediaPlayer.StoppedState:
-            print("video has stopped playing!")
-            self.VisionInformation.setPlainText("CPR Done\nAverage Compression Rate: 140 bpm")
-
-        else:
-            print("testing successful")
-            self.mediaPlayer.play()
-
     @pyqtSlot(bool)
     def update_internet_status(self, is_available):
-        self.ip_address = get_local_ipv4()
+        # Called every second: only touch widgets when something changed.
+        ip_address = get_local_ipv4()
+        if ip_address != self.ip_address:
+            self.ip_address = ip_address
+            self.IpAddressLabel.set_state("IP " + str(ip_address), "neutral")
+            self._refresh_smartglass_info()
+
+        is_available = bool(is_available)
+        changed = is_available != self.internet_available or self.InternetAvailLabel.state() == "neutral"
+        self.internet_available = is_available
 
         if is_available:
-            self.InternetAvailLabel.setText("INTERNET AVAILABLE")
-            self.InternetAvailLabel.setStyleSheet("color: green; font-weight: bold;")
-            self.GoogleSpeechRadioButton.setEnabled(True)
+            if changed:
+                self.InternetAvailLabel.set_state("Internet available", "good")
+                if not self.StopButton.isEnabled():
+                    self.GoogleSpeechRadioButton.setEnabled(True)
         else:
-            self.InternetAvailLabel.setText("NO INTERNET")
-            self.InternetAvailLabel.setStyleSheet("color: red; font-weight: bold;")
-            self.GoogleSpeechRadioButton.setEnabled(False)
+            if changed:
+                self.InternetAvailLabel.set_state("No internet", "bad")
+                self.GoogleSpeechRadioButton.setEnabled(False)
 
             if(not self.MLSpeechRadioButton.isChecked()):
                 #stop everything.
                 self.StopButtonClick()
 
-                #reset everything
-                # self.ResetButtonClick()
-
                 self.DataSourceBox.setEnabled(True)
 
                 self.MLSpeechRadioButton.click()
-
-
-
-    def mediaStateChanged(self, state):
-        if self.player.state() == QMediaPlayer.StoppedState:
-            print("video has stopped playing!")
-            self.VisionInformation.setPlainText("CPR Done\nAverage Compression Rate: 140 bpm")
 
     def _show_shutdown_dialog(self):
         if self.shutdown_dialog is None:
@@ -1479,8 +1473,10 @@ class MainWindow(QWidget):
         self.StartButton.setEnabled(True)
         self.StopButton.setEnabled(False)
         self.DataSourceBox.setEnabled(True)
-        self.GoogleSpeechRadioButton.setEnabled(self.InternetAvailLabel.text() == "INTERNET AVAILABLE")
+        self.GoogleSpeechRadioButton.setEnabled(self.internet_available)
         self.MLSpeechRadioButton.setEnabled(True)
+
+        self._set_running(False)
 
         # Clear widgets
         self.SpeechBox.clear()
@@ -1884,12 +1880,13 @@ def run(argv=None):
 
     print("Starting GUI")
     app = QApplication(filtered_args)
-    screen_resolution = app.desktop().screenGeometry()
+    theme.apply_theme(app)
+    screen_resolution = app.primaryScreen().geometry()
     width, height = screen_resolution.width(), screen_resolution.height()
     print("Screen Resolution\nWidth: %s\nHeight: %s" % (width, height))
 
     window = MainWindow(width, height)
-    window.show()
+    window.showMaximized()
 
     # ------------------------------------------------------------------
     # Prefill: switch source and populate file fields before auto-start
@@ -1897,7 +1894,10 @@ def run(argv=None):
     # ------------------------------------------------------------------
     def _apply_prefill():
         if prefill_source is not None:
-            idx = window.DataSourceBox.findText(prefill_source)
+            # Accepts the logic key ("local files") or the label ("Local Files").
+            idx = window.DataSourceBox.findData(window._normalize_source(prefill_source))
+            if idx < 0:
+                idx = window.DataSourceBox.findText(prefill_source, Qt.MatchFixedString)
             if idx >= 0:
                 window.DataSourceBox.setCurrentIndex(idx)
                 print(f"[prefill] Source set to: {prefill_source!r}")

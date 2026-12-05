@@ -9,8 +9,12 @@ import numpy as np
 PIPE_VIDEO = "/tmp/emsvid"
 FRAME_WIDTH = 480
 FRAME_HEIGHT = 270
+# Default preview box until the GUI reports the video widget's size; frames
+# are scaled (aspect preserved) to fit whatever box is current, capped here.
 DISPLAY_WIDTH = 640
 DISPLAY_HEIGHT = 480
+DISPLAY_MAX_WIDTH = 1920
+DISPLAY_MAX_HEIGHT = 1080
 PIPE_IDLE_TIMEOUT_SECONDS = 5.0
 # Queue depths (drop-oldest). Display: keep latency to ~1 frame. ML: a small
 # cushion so brief inference hiccups don't drop activity frames.
@@ -306,7 +310,16 @@ def _make_display_thread():
             self._last_info_text = None
             self._overlay_lock = threading.Lock()
             self._overlay = None
+            # (width, height) of the video widget; replaced atomically.
+            self._display_size = (DISPLAY_WIDTH, DISPLAY_HEIGHT)
             print("[VisionDisplayThread] Initialized")
+
+        def set_display_size(self, width, height):
+            """Thread-safe; called from the GUI thread when the widget resizes."""
+            self._display_size = (
+                max(1, min(int(width), DISPLAY_MAX_WIDTH)),
+                max(1, min(int(height), DISPLAY_MAX_HEIGHT)),
+            )
 
         def set_overlay(self, overlay):
             """Thread-safe; called from the ML client thread."""
@@ -320,33 +333,40 @@ def _make_display_thread():
             self.wait()
             print("[VisionDisplayThread] Stopped")
 
-        def _draw_overlay(self, cv2, frame):
+        def _draw_overlay(self, cv2, frame, scale):
+            """Draw the latest ML results in place on a BGRA display frame.
+            Box coordinates are in source-frame pixels; `scale` maps them
+            onto the (already resized) display frame."""
             with self._overlay_lock:
                 overlay = self._overlay
             if overlay is None:
-                return frame
-            frame = frame.copy()  # queue frames are read-only views
+                return
+
+            # Text/header grow a little on large previews so they stay legible.
+            k = min(2.0, max(1.0, frame.shape[0] / 360.0))
+            header_h = int(44 * k)
+            font_scale = 0.45 * k
+            thickness = max(1, int(round(k)))
 
             if time.monotonic() - overlay.get("boxes_at", 0.0) <= OVERLAY_BOX_MAX_AGE_SECONDS:
                 for box, text in overlay.get("boxes", ()):
-                    x1, y1, x2, y2 = box
-                    cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 220, 0), 2)
+                    x1, y1, x2, y2 = (int(round(v * scale)) for v in box)
+                    cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 220, 0, 255), 2)
                     cv2.putText(
-                        # keep labels clear of the 44 px header bar
-                        frame, text, (x1, max(60, y1 - 8)),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 220, 0), 2, cv2.LINE_AA,
+                        # keep labels clear of the header bar
+                        frame, text, (x1, max(header_h + 16, y1 - 8)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5 * k, (0, 220, 0, 255), thickness, cv2.LINE_AA,
                     )
 
-            cv2.rectangle(frame, (0, 0), (frame.shape[1], 44), (20, 20, 20), -1)
+            cv2.rectangle(frame, (0, 0), (frame.shape[1], header_h), (20, 20, 20, 255), -1)
             cv2.putText(
-                frame, f"Video ML | {time.strftime('%H:%M:%S')}", (10, 18),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA,
+                frame, f"Video ML | {time.strftime('%H:%M:%S')}", (10, int(18 * k)),
+                cv2.FONT_HERSHEY_SIMPLEX, font_scale, (255, 255, 255, 255), thickness, cv2.LINE_AA,
             )
             cv2.putText(
-                frame, f"Activity: {overlay.get('activity', '')}", (10, 36),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.45, (125, 255, 125), 1, cv2.LINE_AA,
+                frame, f"Activity: {overlay.get('activity', '')}", (10, int(36 * k)),
+                cv2.FONT_HERSHEY_SIMPLEX, font_scale, (125, 255, 125, 255), thickness, cv2.LINE_AA,
             )
-            return frame
 
         def run(self):
             print("[VisionDisplayThread] Started")
@@ -358,25 +378,37 @@ def _make_display_thread():
                 except Exception:
                     continue
                 try:
-                    if info_text is None:  # live frame (status frames carry text)
-                        frame = self._draw_overlay(cv2, frame)
+                    # Scale once, in this thread, to exactly the size the
+                    # widget will paint (aspect preserved) — the GUI thread
+                    # then only blits. Qt's smooth scaler is single-threaded;
+                    # cv2.resize at these sizes spins up OpenCV's worker pool,
+                    # which costs far more CPU than the resize itself.
+                    box_w, box_h = self._display_size
+                    src_h, src_w = frame.shape[:2]
+                    scale = min(box_w / src_w, box_h / src_h)
+                    out_w = max(1, int(src_w * scale))
+                    out_h = max(1, int(src_h * scale))
 
-                    rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                    height, width, channels = rgb_frame.shape
-                    image = QImage(
-                        rgb_frame.data,
-                        width,
-                        height,
-                        channels * width,
-                        QImage.Format_RGB888,
-                    ).copy()  # detach from the numpy buffer before it is freed
-                    scaled = image.scaled(
-                        DISPLAY_WIDTH,
-                        DISPLAY_HEIGHT,
-                        Qt.KeepAspectRatio,
-                        Qt.SmoothTransformation,
-                    )
-                    self.changePixmap.emit(scaled)
+                    # BGRA bytes are exactly QImage::Format_RGB32 on
+                    # little-endian, the format QPainter draws fastest.
+                    bgra = cv2.cvtColor(frame, cv2.COLOR_BGR2BGRA)
+                    image = QImage(bgra.data, src_w, src_h, 4 * src_w, QImage.Format_RGB32)
+                    if (out_w, out_h) != (src_w, src_h):
+                        # returns a new image that owns its pixels
+                        image = image.scaled(out_w, out_h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+                    else:
+                        image = image.copy()  # detach from the numpy buffer
+
+                    if info_text is None:  # live frame (status frames carry text)
+                        # Draw on the scaled pixels so text stays sharp.
+                        ptr = image.bits()
+                        ptr.setsize(image.byteCount())
+                        canvas = np.frombuffer(ptr, np.uint8).reshape(
+                            out_h, image.bytesPerLine() // 4, 4
+                        )
+                        self._draw_overlay(cv2, canvas, scale)
+
+                    self.changePixmap.emit(image)
 
                     if info_text and info_text != self._last_info_text:
                         self.changeVisInfo.emit(info_text)
@@ -458,6 +490,10 @@ class VisionStreamManager:
     def set_overlay(self, overlay):
         """Latest ML results to draw on the live preview (thread-safe)."""
         self.display_thread.set_overlay(overlay)
+
+    def set_display_size(self, width, height):
+        """Size of the GUI video widget; frames are scaled to fit it."""
+        self.display_thread.set_display_size(width, height)
 
 
 # Compatibility alias in case older code still expects the old manager name.
