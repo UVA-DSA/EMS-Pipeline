@@ -34,8 +34,8 @@ whisper_model_size = "finetuned-base-v203"
 
 PATH_TO_WHISPER_CPP_FOLDER = "/home/cogems_nist/Desktop/CognitiveEMS/Pipeline/EMS_Whisper/whisper.cpp"
 num_threads = 4
-step = 2000
-length = 4000
+step = 4000   # ms of new audio per transcription pass
+length = 8000  # ms of audio context per pass (4000 was too short; 16000 re-emits each sentence 3x)
 keep_ms = 200 #audio to keep from previous step in ms
 
 # -- EMS Vision configuration ------
