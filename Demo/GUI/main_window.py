@@ -6,7 +6,11 @@
 # from __future__ import absolute_import, division, print_function
 
 import math
+import ctypes
 import datetime
+import errno
+import signal
+import socket
 import csv
 import sys
 import os
@@ -64,6 +68,39 @@ from GUI import theme
 from GUI.widgets import Card, CurrentPageStack, StatusPill, VideoView
 
 chunkdata = []
+
+
+def _die_with_parent():
+    """preexec_fn: have the kernel SIGTERM the child if the GUI process dies,
+    so a crashed/killed GUI can't leave the WebRTC server holding its port."""
+    try:
+        PR_SET_PDEATHSIG = 1
+        ctypes.CDLL("libc.so.6", use_errno=True).prctl(PR_SET_PDEATHSIG, signal.SIGTERM)
+    except Exception:
+        pass
+
+
+def _tcp_port_owner(host, port):
+    """None if (host, port) can be bound, else a description of who holds it."""
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # like aiohttp
+        probe.bind((host or "0.0.0.0", port))
+        return None
+    except OSError as exc:
+        if exc.errno != errno.EADDRINUSE:
+            return None  # let the server report anything else itself
+    finally:
+        probe.close()
+    try:
+        import psutil
+        for conn in psutil.net_connections(kind="tcp"):
+            if conn.laddr and conn.laddr.port == port and conn.status == psutil.CONN_LISTEN and conn.pid:
+                proc = psutil.Process(conn.pid)
+                return f"PID {conn.pid} ({' '.join(proc.cmdline())[-80:]})"
+    except Exception:
+        pass
+    return "another process"
 
 datacollection = False
 videostream = False
@@ -864,10 +901,29 @@ class MainWindow(QWidget):
             )
             self.showing_qr_code = False
 
+    def _show_start_error(self, title, detail):
+        """Make a failed start impossible to miss: video panel + log."""
+        self.showing_qr_code = False
+        self.video.setText(
+            f'<p><font color="#ff8a8a" size="5"><b>{title}</b></font></p>'
+            f'<p>{detail}</p>'
+        )
+        self.UpdateMsgBox([f"ERROR: {title} {detail}"])
+
     def _start_smartglass_server(self, enabled_types):
         bind_host = self._smartglass_bind_host()
         port = self._smartglass_port()
         ws_url = self._build_smartglass_ws_url(bind_host, port)
+
+        owner = _tcp_port_owner(bind_host, port)
+        if owner is not None:
+            print(f"[GUI] Smartglass port {port} already in use by {owner}")
+            self._show_start_error(
+                f"Port {port} is already in use.",
+                f"Held by {owner}. Probably a WebRTC server left over from an "
+                "earlier run: stop it, then press Start again.",
+            )
+            return False
 
         env = os.environ.copy()
         env.update(
@@ -894,6 +950,7 @@ class MainWindow(QWidget):
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            preexec_fn=_die_with_parent if sys.platform.startswith("linux") else None,
         )
         self._start_smartglass_log_reader()
 
@@ -903,8 +960,14 @@ class MainWindow(QWidget):
                 f"WebRTC server exited immediately with code {self.smartglass_process.returncode}. "
                 "Check the SmartglassServer logs above for details."
             )
+            exit_code = self.smartglass_process.returncode
+            print(f"[GUI] {error_msg}")
             self.stop_source_processes()
-            self.UpdateMsgBox([error_msg])
+            self._show_start_error(
+                "Smart Glasses server failed to start.",
+                f"It exited with code {exit_code}. "
+                "See the [SmartglassServer] lines in the terminal.",
+            )
             return False
 
         self.smartglass_ws_url = ws_url
