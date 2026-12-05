@@ -1,16 +1,26 @@
 """
 VideoMLClient — QThread that forwards frames from the vision pipe to the
-inference Docker container, draws detection boxes, and emits:
-  - annotatedFrame (QImage)  -> connect to setImage to replace the video widget
-  - activityResult (str)     -> connect to set VisionInformation box text
+inference Docker container and publishes results. It does NOT drive the video
+widget: the live preview comes from VisionDisplayThread, which draws the
+latest results from here on top of every frame.
+
+Rates:
+  - Activity recognition runs on every frame (~30 fps). The MTRSAP TensorRT
+    engine consumes a fixed 30-step window that was trained on 30 fps video,
+    so feeding it fewer frames would change its temporal context.
+  - DETR object detection runs at DETR_TARGET_HZ (default 10 Hz).
+
+Signals:
+  - overlayUpdated (dict)  -> VisionStreamManager.set_overlay (DirectConnection)
+  - activityResult (str)   -> VisionInformation box text (emitted on change)
 """
+import os
 import queue
 import time
 
 import numpy as np
 import requests
-from PyQt5.QtCore import QThread, Qt, pyqtSignal
-from PyQt5.QtGui import QImage
+from PyQt5.QtCore import QThread, pyqtSignal
 
 from IO.bbox_engine import (
     BBoxPublisher,
@@ -26,9 +36,11 @@ ACTIVITY_ENDPOINT_TEMPLATE = "/infer/activity/{stream_id}"
 ACTIVITY_STREAM_ID = "ems_stream"
 JPEG_QUALITY = 85
 REQUEST_TIMEOUT_SECONDS = 5
-DISPLAY_WIDTH = 640
-DISPLAY_HEIGHT = 480
-HEALTH_LOG_INTERVAL_FRAMES = 30
+# Object detection rate; override with EMS_DETR_HZ.
+DETR_TARGET_HZ = float(os.environ.get("EMS_DETR_HZ", "10") or "10")
+HEALTH_LOG_INTERVAL_FRAMES = 90
+# The info box text changes almost every frame (scores); cap GUI-thread updates.
+INFO_BOX_MIN_INTERVAL_SECONDS = 0.2
 IDLE_LOG_INTERVAL_SECONDS = 2.0
 ACTIVITY_FEEDBACK_THRESHOLD = 0.25
 BBOX_CONFIDENCE_THRESHOLD = 0.70
@@ -45,41 +57,27 @@ def _opencv():
     return cv2
 
 
-def _draw_detections(frame_bgr, detections):
-    """Draw bounding boxes and labels onto frame in-place."""
-    cv2 = _opencv()
-    for det in detections:
+def _overlay_boxes(detections):
+    """Display-ready boxes for the live preview: [((x1, y1, x2, y2), text)]."""
+    boxes = []
+    for det in detections or []:
         if is_excluded_bbox_label(det.get("label")):
             continue
         box = det.get("box_xyxy", [])
         if len(box) != 4:
             continue
-        x1, y1, x2, y2 = [int(round(v)) for v in box]
+        try:
+            x1, y1, x2, y2 = [int(round(float(v))) for v in box]
+            score = float(det.get("score", 0.0))
+        except (TypeError, ValueError):
+            continue
         label = normalize_bbox_label(det.get("label", "?")) or "?"
-        score = det.get("score", 0.0)
-        color = (0, 220, 0)
-        cv2.rectangle(frame_bgr, (x1, y1), (x2, y2), color, 2)
-        text = f"{label} {score:.2f}"
-        cv2.putText(
-            frame_bgr, text,
-            (x1, max(20, y1 - 8)),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2, cv2.LINE_AA,
-        )
-
-
-def _frame_to_qimage(frame_bgr):
-    """Convert a BGR numpy frame to a scaled QImage ready for the video widget."""
-    rgb = frame_bgr[:, :, ::-1].copy()
-    h, w, ch = rgb.shape
-    img = QImage(rgb.data, w, h, ch * w, QImage.Format_RGB888).copy()
-    return img.scaled(
-        DISPLAY_WIDTH, DISPLAY_HEIGHT,
-        Qt.KeepAspectRatio, Qt.SmoothTransformation,
-    )
+        boxes.append(((x1, y1, x2, y2), f"{label} {score:.2f}"))
+    return boxes
 
 
 class VideoMLClient(QThread):
-    annotatedFrame = pyqtSignal(QImage)  # -> connect to setImage
+    overlayUpdated = pyqtSignal(object)  # -> VisionStreamManager.set_overlay
     activityResult = pyqtSignal(str)     # -> connect to VisionInformation.setText
 
     def __init__(self, ml_queue, parent=None):
@@ -91,6 +89,16 @@ class VideoMLClient(QThread):
         self._last_idle_log_at = 0.0
         self._last_published_action_feedback = None
         self._last_act_line = "buffering..."
+        self._last_activity_text = None
+        self._last_activity_emit_at = 0.0
+        # Latest DETR results, reused by the frames between DETR runs.
+        self._detr_period = 1.0 / DETR_TARGET_HZ if DETR_TARGET_HZ > 0 else 0.0
+        self._next_detr_at = 0.0
+        self._detections = []
+        self._bbox_boxes = []
+        self._overlay_boxes = []
+        self._boxes_at = 0.0
+        self._det_line = "none"
         self._bbox_publisher = BBoxPublisher()
         self._feedback_publisher = FeedbackPublisher()
         print("[VideoMLClient] Initialized")
@@ -225,7 +233,6 @@ class VideoMLClient(QThread):
     def run(self):
         print("[VideoMLClient] Started")
 
-        import os
         _log_dir = "/tmp/ems_session_logs"
         os.makedirs(_log_dir, exist_ok=True)
         _log_path = f"{_log_dir}/video_ml_{time.strftime('%Y%m%d_%H%M%S')}.txt"
@@ -240,6 +247,9 @@ class VideoMLClient(QThread):
         act_url = SERVER_BASE_URL + ACTIVITY_ENDPOINT_TEMPLATE.format(
             stream_id=ACTIVITY_STREAM_ID
         )
+
+        rate_window_started = time.monotonic()
+        detr_runs = 0
 
         while self.is_running:
             # ml_queue holds raw BGR numpy frames (no overlay drawn yet)
@@ -268,16 +278,12 @@ class VideoMLClient(QThread):
             frame_started = time.monotonic()
             queue_wait_ms = (frame_started - wait_started) * 1000.0
             self._last_frame_received_at = frame_started
-            annotated = frame.copy()
-            detections = []
-            bbox_boxes = []
             act_line = "buffering..."
             action_feedback = ""
-            det_line = "none"
+            detr_ran = False
             encode_ms = 0.0
             detr_ms = 0.0
             act_ms = 0.0
-            emit_ms = 0.0
 
             encode_started = time.monotonic()
             try:
@@ -288,33 +294,45 @@ class VideoMLClient(QThread):
             finally:
                 encode_ms = (time.monotonic() - encode_started) * 1000.0
 
-            # --- DETR object detection ---
-            detr_started = time.monotonic()
-            try:
-                detr = self._post(session, detr_url, image_bytes)
-                detections = detr.get("detections", [])
-                bbox_boxes = self._build_bbox_boxes(detections, frame.shape)
-                det_strs = [
-                    f"{normalize_bbox_label(d.get('label', '?')) or '?'} "
-                    f"{d.get('score', 0):.2f}"
-                    for d in detections
-                    if not is_excluded_bbox_label(d.get("label"))
-                ]
-                det_strs = det_strs[:3]
-                det_line = ", ".join(det_strs) if det_strs else "none"
-            except Exception as e:
-                det_line = f"DETR unavailable ({e})"
-            finally:
-                detr_ms = (time.monotonic() - detr_started) * 1000.0
+            # --- DETR object detection (rate-limited to DETR_TARGET_HZ) ---
+            if frame_started >= self._next_detr_at:
+                self._next_detr_at += self._detr_period
+                if self._next_detr_at < frame_started:  # fell behind / first run
+                    self._next_detr_at = frame_started + self._detr_period
+                detr_ran = True
+                detr_started = time.monotonic()
+                try:
+                    detr = self._post(session, detr_url, image_bytes)
+                    self._detections = detr.get("detections", [])
+                    self._bbox_boxes = self._build_bbox_boxes(self._detections, frame.shape)
+                    det_strs = [
+                        f"{normalize_bbox_label(d.get('label', '?')) or '?'} "
+                        f"{d.get('score', 0):.2f}"
+                        for d in self._detections
+                        if not is_excluded_bbox_label(d.get("label"))
+                    ]
+                    det_strs = det_strs[:3]
+                    self._det_line = ", ".join(det_strs) if det_strs else "none"
+                except Exception as e:
+                    self._detections = []
+                    self._bbox_boxes = []
+                    self._det_line = f"DETR unavailable ({e})"
+                finally:
+                    detr_ms = (time.monotonic() - detr_started) * 1000.0
+                self._overlay_boxes = _overlay_boxes(self._detections)
+                self._boxes_at = time.monotonic()
+                # Only publish to the glasses when there is a new result.
+                self._bbox_publisher.publish(self._frame_id, self._bbox_boxes)
+                detr_runs += 1
 
-            # --- Activity recognition ---
+            # --- Activity recognition (every frame) ---
             act_started = time.monotonic()
             activity = None
             try:
                 act = self._post(session, act_url, image_bytes)
                 activity = act.get("activity")
                 if isinstance(activity, dict):
-                    action_feedback = self._build_action_feedback(activity, bbox_boxes)
+                    action_feedback = self._build_action_feedback(activity, self._bbox_boxes)
                     act_line = action_feedback or "Not confident"
                 else:
                     buf = act.get("buffer_size", "?")
@@ -347,46 +365,42 @@ class VideoMLClient(QThread):
             # between predictions.
             if isinstance(activity, dict) and action_feedback:
                 self._last_act_line = action_feedback
-            overlay_act_line = self._last_act_line
 
-            # Draw boxes on annotated copy then add status bar overlay
-            _draw_detections(annotated, detections)
-            ts = time.strftime("%H:%M:%S")
-            cv2 = _opencv()
-            cv2.rectangle(annotated, (0, 0), (annotated.shape[1], 44), (20, 20, 20), -1)
-            cv2.putText(
-                annotated, f"Video ML | {ts}", (10, 18),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA,
+            # Hand the latest results to the live preview (drawn on every
+            # displayed frame) and update the info box only when it changes.
+            self.overlayUpdated.emit({
+                "boxes": self._overlay_boxes,
+                "boxes_at": self._boxes_at,
+                "activity": self._last_act_line,
+            })
+            activity_text = (
+                f"[Video ML @ {time.strftime('%H:%M:%S')}]\n"
+                f"Activity: {act_line}\nDetections: {self._det_line}"
             )
-            cv2.putText(
-                annotated, f"Activity: {overlay_act_line}", (10, 36),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.45, (125, 255, 125), 1, cv2.LINE_AA,
-            )
-
-            emit_started = time.monotonic()
-            self.annotatedFrame.emit(_frame_to_qimage(annotated))
-            self.activityResult.emit(
-                f"[Video ML @ {ts}]\nActivity: {act_line}\nDetections: {det_line}"
-            )
-            if self._bbox_publisher.publish(self._frame_id, bbox_boxes):
-                if bbox_boxes or self._frame_id % HEALTH_LOG_INTERVAL_FRAMES == 0:
-                    pass
-                    # print(
-                    #     f"[VideoMLClient] Published bbox frame: "
-                    #     f"frame_id={self._frame_id} boxes={len(bbox_boxes)}"
-                    # )
+            if (
+                activity_text != self._last_activity_text
+                and frame_started - self._last_activity_emit_at >= INFO_BOX_MIN_INTERVAL_SECONDS
+            ):
+                self.activityResult.emit(activity_text)
+                self._last_activity_text = activity_text
+                self._last_activity_emit_at = frame_started
             self._publish_action_feedback(action_feedback)
-            emit_ms = (time.monotonic() - emit_started) * 1000.0
             total_ms = (time.monotonic() - frame_started) * 1000.0
 
             if self._frame_id % HEALTH_LOG_INTERVAL_FRAMES == 0:
+                now = time.monotonic()
+                elapsed = max(now - rate_window_started, 1e-6)
                 print(
                     f"[VideoMLClient] Frame {self._frame_id} | "
+                    f"activity={HEALTH_LOG_INTERVAL_FRAMES / elapsed:.1f}Hz "
+                    f"detr={detr_runs / elapsed:.1f}Hz | "
                     f"queue={queue_wait_ms:.1f}ms encode={encode_ms:.1f}ms "
-                    f"detr={detr_ms:.1f}ms act={act_ms:.1f}ms "
-                    f"emit={emit_ms:.1f}ms total={total_ms:.1f}ms | "
-                    f"Activity: {act_line} | Detections: {det_line}"
+                    f"detr={detr_ms:.1f}ms{'' if detr_ran else '(skipped)'} "
+                    f"act={act_ms:.1f}ms total={total_ms:.1f}ms | "
+                    f"Activity: {act_line} | Detections: {self._det_line}"
                 )
+                rate_window_started = now
+                detr_runs = 0
 
         session.close()
         try:

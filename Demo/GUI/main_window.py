@@ -513,7 +513,9 @@ class MainWindow(QWidget):
         sim_seb.setup_pipes()
 
         self.VideoProcess = VisionStreamManager(data_path, videostream)
-        # Do NOT connect changePixmap here — VideoML owns the video widget always.
+        # The live preview is driven by the display thread at the incoming frame
+        # rate; VideoML only supplies the overlay (see _start_video_ml_client).
+        self.VideoProcess.changePixmap.connect(self.setImage)
         self.VideoProcess.changeVisInfo.connect(self.handle_message2)
         self.VideoProcess.start()
 
@@ -536,7 +538,11 @@ class MainWindow(QWidget):
     def _start_video_ml_client(self):
         print("[GUI] Starting Video ML client...")
         self.VideoMLProcess = VideoMLClient(self.VideoProcess.ml_queue)
-        self.VideoMLProcess.annotatedFrame.connect(self.setImage)
+        # DirectConnection: set_overlay is a lock-protected setter, so it can run
+        # in the ML thread without a round trip through the GUI event loop.
+        self.VideoMLProcess.overlayUpdated.connect(
+            self.VideoProcess.set_overlay, Qt.DirectConnection
+        )
         self.VideoMLProcess.activityResult.connect(self._on_video_ml_result)
         self.VideoMLProcess.start()
 
