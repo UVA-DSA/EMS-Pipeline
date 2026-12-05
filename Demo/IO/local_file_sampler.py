@@ -55,6 +55,9 @@ def local_file_sampler_process(
         2 = audio playback  5 = audio ML
         3 = csv display     6 = csv ML
     """
+    from Utils.process_guard import die_with_parent, popen_die_with_parent_kwargs
+
+    die_with_parent()
     pid = os.getpid()
     print(f"[LocalSampler] Starting, PID={pid}")
     print(f"[LocalSampler] video={video_file}  csv={csv_file}")
@@ -231,6 +234,7 @@ def local_file_sampler_process(
                         stdout=subprocess.PIPE,
                         stderr=_vlog,
                         bufsize=10 ** 8,
+                        **popen_die_with_parent_kwargs(),
                     )
                 except Exception as exc:
                     _vlog.flush(); _vlog.close()
@@ -251,6 +255,7 @@ def local_file_sampler_process(
                         stdout=subprocess.PIPE,
                         stderr=_alog,
                         bufsize=10 ** 8,
+                        **popen_die_with_parent_kwargs(),
                     )
                 except Exception as exc:
                     _alog.flush(); _alog.close()
@@ -393,6 +398,14 @@ def local_file_sampler_process(
             finally:
                 for proc in (video_proc, audio_proc):
                     if proc is not None:
+                        try:
+                            # Close our read end first: an ffmpeg blocked
+                            # writing a full stdout pipe would otherwise sit
+                            # out the whole terminate timeout.
+                            if proc.stdout is not None:
+                                proc.stdout.close()
+                        except Exception:
+                            pass
                         try:
                             proc.terminate()
                             proc.wait(timeout=2)

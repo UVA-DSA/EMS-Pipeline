@@ -17,6 +17,7 @@ import os
 import subprocess
 import threading
 import time
+import traceback
 from io import BytesIO
 
 from PyQt5.QtWidgets import *
@@ -54,6 +55,7 @@ from IO.audio_output import AudioStreamManager
 #from Feedback import FeedbackClient
 
 from Utils.GenUtils.genutils import InternetCheckThread, get_local_ipv4
+from Utils.process_guard import popen_die_with_parent_kwargs, terminate_child_processes
 from Utils.runtime_paths import demo_path, etc_path
 from Utils import pipeline_config
 
@@ -68,16 +70,6 @@ from GUI import theme
 from GUI.widgets import Card, CurrentPageStack, StatusPill, VideoView
 
 chunkdata = []
-
-
-def _die_with_parent():
-    """preexec_fn: have the kernel SIGTERM the child if the GUI process dies,
-    so a crashed/killed GUI can't leave the WebRTC server holding its port."""
-    try:
-        PR_SET_PDEATHSIG = 1
-        ctypes.CDLL("libc.so.6", use_errno=True).prctl(PR_SET_PDEATHSIG, signal.SIGTERM)
-    except Exception:
-        pass
 
 
 def _tcp_port_owner(host, port):
@@ -122,6 +114,57 @@ data_path = str(demo_path("data_collection_folder", dt_string)) + "/"
 # Main Window of the Application
 
 
+
+
+# Hard limit for the whole shutdown; after this the remaining children are
+# killed and the process exits so the window can never hang on close.
+SHUTDOWN_WATCHDOG_MS = 30000
+
+
+class _StopWorker(QtCore.QThread):
+    """
+    Runs (label, callable) stop steps off the GUI thread so the window keeps
+    painting (and the shutdown dialog shows progress) while managers join
+    their processes. Each step is isolated: one failing never skips the rest.
+    """
+
+    progress = QtCore.pyqtSignal(str)
+
+    def __init__(self, steps):
+        super().__init__()
+        self.steps = steps
+
+    def run(self):
+        for label, fn in self.steps:
+            self.progress.emit(label)
+            started = time.monotonic()
+            try:
+                fn()
+            except Exception:
+                print(f"[Shutdown] Step failed: {label}")
+                traceback.print_exc()
+            print(f"[Shutdown] {label} ({time.monotonic() - started:.1f}s)")
+
+
+def _terminate_popen(proc, timeout=3.0):
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=1)
+    if proc.stdout is not None:
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
+
+
+def _sweep_leftover_children():
+    leftovers = terminate_child_processes(timeout=2.0)
+    for desc in leftovers:
+        print(f"[Shutdown] Stopped leftover child process: {desc}")
 
 
 class MainWindow(QWidget):
@@ -171,6 +214,9 @@ class MainWindow(QWidget):
         self.shutdown_dialog = None
         self.shutdown_dialog_message = None
         self.is_closing = False
+        self._stop_worker = None
+        self._close_requested = False
+        self._shutdown_complete = False
         self.simulator_config = {
             "height": 270,
             "width": 480,
@@ -736,61 +782,71 @@ class MainWindow(QWidget):
         )
         self.smartglass_log_thread.start()
 
+    # ---- stopping -----------------------------------------------------------
+    # Managers are detached from the window first (on the GUI thread), then
+    # stopped; so the rest of the GUI never sees a half-stopped manager.
+    PIPELINE_STOP_ORDER = (
+        # VideoML first: it holds a reference to VideoProcess's ml_queue.
+        ("VideoMLProcess", "Stopping video ML…"),
+        ("VideoProcess", "Stopping video stream…"),
+        ("AudioProcess", "Stopping audio playback…"),
+        ("IMUProcess", "Stopping smartwatch stream…"),
+        ("SpeechProcess", "Stopping speech recognition…"),
+        ("ProtocolProcess", "Stopping protocol model…"),
+    )
+
+    def _take_source_stop_steps(self):
+        steps = []
+        srt_client, self.srt_client = self.srt_client, None
+        if srt_client is not None:
+            steps.append(("Stopping data source…", srt_client.stop))
+        smartglass, self.smartglass_process = self.smartglass_process, None
+        if smartglass is not None:
+            steps.append(("Stopping smart glasses server…", lambda: _terminate_popen(smartglass)))
+        self.smartglass_log_thread = None
+        self.smartglass_ws_url = None
+        self.showing_qr_code = False
+        return steps
+
+    def _take_pipeline_stop_steps(self):
+        steps = []
+        for attr, label in self.PIPELINE_STOP_ORDER:
+            manager = getattr(self, attr)
+            setattr(self, attr, None)
+            if manager is not None:
+                steps.append((label, manager.stop))
+        return steps
+
+    @staticmethod
+    def _run_steps_now(steps):
+        """Synchronous variant (used for quick cleanups on error paths)."""
+        for label, fn in steps:
+            try:
+                fn()
+            except Exception:
+                print(f"[GUI] Step failed: {label}")
+                traceback.print_exc()
+
     def stop_pipeline_processes(self):
-        # Stop VideoML first — it holds a reference to VideoProcess's ml_queue.
-        if self.VideoMLProcess is not None:
-            print("[GUI] Stopping Video ML client...")
-            self.VideoMLProcess.stop()
-            self.VideoMLProcess = None
-
-        if self.VideoProcess is not None:
-            print("[GUI] Stopping video stream...")
-            self.VideoProcess.stop()
-            self.VideoProcess = None
-
-        if self.AudioProcess is not None:
-            print("[GUI] Stopping audio stream...")
-            self.AudioProcess.stop()
-            self.AudioProcess = None
-
-        if self.IMUProcess is not None:
-            print("[GUI] Stopping IMU stream...")
-            self.IMUProcess.stop()
-            self.IMUProcess = None
-
-        if self.SpeechProcess is not None:
-            print("[GUI] Stopping speech process...")
-            self.SpeechProcess.stop()
-            self.SpeechProcess = None
-
-        if self.ProtocolProcess is not None:
-            print("[GUI] Stopping protocol process...")
-            self.ProtocolProcess.stop()
-            self.ProtocolProcess = None
+        self._run_steps_now(self._take_pipeline_stop_steps())
 
     def stop_source_processes(self):
-        if self.srt_client is not None:
-            print("[GUI] Stopping SRT receiver...")
-            self.srt_client.stop()
-            self.srt_client = None
+        self._run_steps_now(self._take_source_stop_steps())
 
-        if self.smartglass_process is not None:
-            print("[GUI] Stopping smartglass WebRTC server...")
-            if self.smartglass_process.poll() is None:
-                self.smartglass_process.terminate()
-                try:
-                    self.smartglass_process.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    self.smartglass_process.kill()
-                    self.smartglass_process.wait(timeout=1)
+    def _run_steps_async(self, steps, on_done, on_progress=None):
+        worker = _StopWorker(steps)
+        if on_progress is not None:
+            worker.progress.connect(on_progress)
+        worker.finished.connect(lambda: self._on_stop_worker_finished(worker, on_done))
+        self._stop_worker = worker
+        worker.start()
 
-            if self.smartglass_process.stdout is not None:
-                self.smartglass_process.stdout.close()
-
-            self.smartglass_process = None
-            self.smartglass_log_thread = None
-            self.smartglass_ws_url = None
-            self.showing_qr_code = False
+    def _on_stop_worker_finished(self, worker, on_done):
+        worker.wait()
+        # Release the stopped managers here, on the GUI thread that owns them.
+        worker.steps = None
+        self._stop_worker = None
+        on_done()
 
     def _should_play_audio_locally(self):
         return 2 in self._build_enabled_modalities()
@@ -950,7 +1006,7 @@ class MainWindow(QWidget):
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
-            preexec_fn=_die_with_parent if sys.platform.startswith("linux") else None,
+            **popen_die_with_parent_kwargs(),  # never outlive the GUI
         )
         self._start_smartglass_log_reader()
 
@@ -1205,12 +1261,13 @@ class MainWindow(QWidget):
                 self.GoogleSpeechRadioButton.setEnabled(False)
 
             if(not self.MLSpeechRadioButton.isChecked()):
-                #stop everything.
+                # Switch to Whisper, then stop everything; the restart after
+                # the stop picks up the radio state. (Signals blocked so the
+                # speech manager isn't restarted while the stop is running.)
+                self.MLSpeechRadioButton.blockSignals(True)
+                self.MLSpeechRadioButton.setChecked(True)
+                self.MLSpeechRadioButton.blockSignals(False)
                 self.StopButtonClick()
-
-                self.DataSourceBox.setEnabled(True)
-
-                self.MLSpeechRadioButton.click()
 
     def _show_shutdown_dialog(self):
         if self.shutdown_dialog is None:
@@ -1279,38 +1336,68 @@ class MainWindow(QWidget):
         self.shutdown_dialog.raise_()
         self.shutdown_dialog.activateWindow()
         QApplication.setOverrideCursor(Qt.WaitCursor)
-        QApplication.processEvents(QtCore.QEventLoop.ExcludeUserInputEvents)
+
+    @pyqtSlot(str)
+    def _set_shutdown_message(self, text):
+        if self.shutdown_dialog_message is not None:
+            self.shutdown_dialog_message.setText(text)
 
     def _hide_shutdown_dialog(self):
         if self.shutdown_dialog is not None:
             self.shutdown_dialog.hide()
         if QApplication.overrideCursor() is not None:
             QApplication.restoreOverrideCursor()
-        QApplication.processEvents(QtCore.QEventLoop.ExcludeUserInputEvents)
 
     def closeEvent(self, event):
         """
-        Called when the GUI window is closed.
-        Clean up all processes before exiting.
+        Called when the GUI window is closed. The event is ignored while the
+        cleanup runs on a worker thread (the dialog shows each step); the
+        window closes for real from _finish_close().
         """
-        if self.is_closing:
-            event.ignore()
+        if self._shutdown_complete:
+            event.accept()
             return
+        event.ignore()
+        if self.is_closing:
+            return  # shutdown already in progress
 
         self.is_closing = True
+        print("[GUI] Closing, cleaning up processes...")
         self._show_shutdown_dialog()
+        QtCore.QTimer.singleShot(SHUTDOWN_WATCHDOG_MS, self._force_shutdown)
 
+        if self._stop_worker is not None:
+            # A Stop is still running: let it finish, then shut down
+            # (see _after_stop).
+            self._close_requested = True
+            self._set_shutdown_message("Finishing stop…")
+            return
+        self._begin_close_shutdown()
+
+    def _begin_close_shutdown(self):
+        steps = [("Stopping internet monitor…", self.internet_check_thread.stop)]
+        steps += self._take_source_stop_steps() + self._take_pipeline_stop_steps()
+        steps.append(("Cleaning up leftover processes…", _sweep_leftover_children))
+        self._run_steps_async(steps, self._finish_close, self._set_shutdown_message)
+
+    def _finish_close(self):
+        print("[GUI] All processes stopped")
+        self._shutdown_complete = True
+        self._hide_shutdown_dialog()
+        self.close()
+
+    def _force_shutdown(self):
+        if self._shutdown_complete:
+            return
+        print(f"[GUI] Shutdown did not finish within {SHUTDOWN_WATCHDOG_MS / 1000:.0f}s; "
+              "killing remaining child processes and exiting.", flush=True)
         try:
-            print("[GUI] Closing, cleaning up processes...")
-            self.internet_check_thread.stop()
-            self.stop_source_processes()
-            self.stop_pipeline_processes()
-            print("[GUI] All processes stopped")
+            for desc in terminate_child_processes(timeout=1.0):
+                print(f"[GUI] Killed: {desc}", flush=True)
         finally:
-            self._hide_shutdown_dialog()
-            self.is_closing = False
-
-        event.accept()
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(1)
 
     # Called when closing the GUI
     def closeEvent1(self, event):
@@ -1525,12 +1612,27 @@ class MainWindow(QWidget):
     @pyqtSlot()
     def StopButtonClick(self):
         """
-        Stop all streaming processes and reset to pre-start state.
+        Stop all streaming processes and reset to pre-start state. The stop
+        runs on a worker thread; _after_stop() restores the UI and restarts
+        the idle pipeline once it is done.
         """
+        if self._stop_worker is not None or self.is_closing:
+            return  # a stop/shutdown is already in progress
         print("Stop pressed!")
         self.UpdateMsgBox(["Stopping!"])
-        self.stop_source_processes()
-        self.stop_pipeline_processes()
+        for widget in (self.StartButton, self.StopButton, self.DataSourceBox,
+                       self.GoogleSpeechRadioButton, self.MLSpeechRadioButton):
+            widget.setEnabled(False)
+        self.RunStatusLabel.set_state("Stopping…", "active")
+
+        steps = self._take_source_stop_steps() + self._take_pipeline_stop_steps()
+        steps.append(("Cleaning up leftover processes…", _sweep_leftover_children))
+        self._run_steps_async(steps, self._after_stop)
+
+    def _after_stop(self):
+        if self._close_requested:
+            self._begin_close_shutdown()
+            return
 
         # Re-enable UI controls
         self.StartButton.setEnabled(True)
@@ -1538,7 +1640,6 @@ class MainWindow(QWidget):
         self.DataSourceBox.setEnabled(True)
         self.GoogleSpeechRadioButton.setEnabled(self.internet_available)
         self.MLSpeechRadioButton.setEnabled(True)
-
         self._set_running(False)
 
         # Clear widgets
@@ -1942,6 +2043,13 @@ def run(argv=None):
     configure_runtime(filtered_args)
 
     print("Starting GUI")
+    # PyQt5 aborts the whole process on an exception escaping a slot or event
+    # handler, which skips all cleanup. Log it instead and keep running.
+    def _log_unhandled_exception(exc_type, exc_value, exc_tb):
+        print("[GUI] Unhandled exception:", file=sys.stderr)
+        traceback.print_exception(exc_type, exc_value, exc_tb)
+    sys.excepthook = _log_unhandled_exception
+
     app = QApplication(filtered_args)
     theme.apply_theme(app)
     screen_resolution = app.primaryScreen().geometry()
@@ -1950,6 +2058,21 @@ def run(argv=None):
 
     window = MainWindow(width, height)
     window.showMaximized()
+
+    # Ctrl+C / `kill` (SIGINT / SIGTERM) run the same clean shutdown as
+    # closing the window. Python only runs signal handlers when it gets
+    # control, so wake the interpreter regularly while Qt's loop runs.
+    from PyQt5.QtCore import QTimer as _QTimer
+
+    def _close_on_signal(signum, _frame):
+        print(f"[GUI] Received signal {signum}; shutting down cleanly...")
+        window.close()
+
+    signal.signal(signal.SIGINT, _close_on_signal)
+    signal.signal(signal.SIGTERM, _close_on_signal)
+    signal_wakeup_timer = _QTimer()
+    signal_wakeup_timer.timeout.connect(lambda: None)
+    signal_wakeup_timer.start(250)
 
     # ------------------------------------------------------------------
     # Prefill: switch source and populate file fields before auto-start

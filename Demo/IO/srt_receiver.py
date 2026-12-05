@@ -18,7 +18,7 @@ import ctypes.util
 import struct
 import time
 import zlib
-from multiprocessing import Process, Value
+import multiprocessing as mp
 
 libsrt = None
 libsrt_load_error = None
@@ -182,6 +182,9 @@ def srt_receiver_process(host, port, width, height, enabled_types, running_flag)
                        1=video, 2=audio, 3=csv, 4=video_ml, 5=audio_ml, 6=csv_ml
         running_flag: Shared Value to control process lifecycle
     """
+    from Utils.process_guard import die_with_parent
+
+    die_with_parent()
     print(f"[SRTProcess] Starting, PID: {os.getpid()}")
     print(f"[SRTProcess] Connecting to {host}:{port}")
     print(f"[SRTProcess] Video: {width}x{height}")
@@ -660,11 +663,13 @@ class SRTReceiverProcess:
         self.enabled_types = enabled_types if enabled_types is not None else {1, 2, 3}
         self.last_error = None
 
-        # Multiprocessing components
-        self.running_flag = Value(ctypes.c_bool, True)
+        # Multiprocessing components. Spawn, not fork: forking the
+        # multithreaded GUI process can deadlock the child.
+        self.ctx = mp.get_context("spawn")
+        self.running_flag = self.ctx.Value(ctypes.c_bool, True)
 
         # Receiver process
-        self.receiver_process = Process(
+        self.receiver_process = self.ctx.Process(
             target=srt_receiver_process,
             args=(host, port, width, height, self.enabled_types, self.running_flag),
             daemon=True

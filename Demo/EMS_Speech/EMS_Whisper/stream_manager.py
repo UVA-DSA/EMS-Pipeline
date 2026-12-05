@@ -169,6 +169,10 @@ def whisper_speech_process(audio_ml_pipe, transcript_fifo, transcript_queue, run
       3. Read transcript lines from the FIFO.
       4. Push transcript lines back to the GUI queue.
     """
+    from Utils.process_guard import die_with_parent, popen_die_with_parent_kwargs
+
+    die_with_parent()
+    transcript_queue.cancel_join_thread()
     print(f"[WhisperProcess] Starting, PID: {os.getpid()}")
 
     whisper_proc = None
@@ -226,6 +230,7 @@ def whisper_speech_process(audio_ml_pipe, transcript_fifo, transcript_queue, run
             text=True,
             bufsize=1,
             env=env,
+            **popen_die_with_parent_kwargs(),  # egosim_stream dies with us
         )
         print(f"[WhisperProcess] Whisper started (PID: {whisper_proc.pid})")
 
@@ -457,10 +462,13 @@ class SpeechProcessManager:
 
     def stop(self):
         print("[SpeechProcessManager] Stopping...")
-
-        subprocess.run(["pkill", "-f", "egosim_stream"], stderr=subprocess.DEVNULL)
+        from Utils.process_guard import terminate_tree
 
         self.running_flag.value = False
+        # Stop only *our* egosim_stream (it unblocks the transcript reader),
+        # not every egosim_stream on the machine.
+        if self.whisper_process.pid is not None:
+            terminate_tree(self.whisper_process.pid, timeout=3.0)
         self.whisper_process.join(timeout=2)
 
         if self.whisper_process.is_alive():

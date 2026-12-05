@@ -7,6 +7,9 @@ def audio_player_process(pipe_path, running_flag):
     """
     Separate process that reads audio from a named pipe and plays it.
     """
+    from Utils.process_guard import die_with_parent
+
+    die_with_parent()
     import pyaudio
 
     print(f"[AudioProcess] Starting, PID: {os.getpid()}")
@@ -128,7 +131,10 @@ class AudioStreamManager:
 
     def stop(self):
         print("[AudioStreamManager] Stopping...")
+        from Utils.process_guard import wake_fifo_reader
+
         self.running_flag.value = False
+        wake_fifo_reader(self.pipe_audio)  # player may be blocked in open()
         self.player_process.join(timeout=3)
 
         if self.player_process.is_alive():

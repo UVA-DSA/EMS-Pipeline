@@ -84,6 +84,13 @@ def vision_reader_process(pipe_path, frame_queue, running_flag, frame_width, fra
     Read raw frames from the display video pipe, add a lightweight overlay,
     and forward the annotated frames back to the GUI bridge queue.
     """
+    from Utils.process_guard import die_with_parent
+
+    die_with_parent()
+    # Don't block process exit flushing frames nobody will read any more.
+    frame_queue.cancel_join_thread()
+    if ml_queue is not None:
+        ml_queue.cancel_join_thread()
     print(f"[VisionProcess] Starting, PID: {os.getpid()}")
 
     try:
@@ -464,7 +471,10 @@ class VisionStreamManager:
 
     def stop(self):
         print("[VisionStreamManager] Stopping...")
+        from Utils.process_guard import wake_fifo_reader
+
         self.running_flag.value = False
+        wake_fifo_reader(self.pipe_video)  # reader may be blocked in open()
         self.reader_process.join(timeout=3)
 
         if self.reader_process.is_alive():

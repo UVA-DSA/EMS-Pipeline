@@ -3,8 +3,8 @@
 import os
 import time
 import csv
-from multiprocessing import Process, Queue, Value
 import ctypes
+import multiprocessing as mp
 
 from PyQt5.QtCore import QThread, pyqtSignal
 
@@ -19,7 +19,12 @@ def imu_reader_process(pipe_path, data_queue, running_flag, data_path="", save_e
         data_path: Path for data collection
         save_enabled: Whether to save data to file
     """
+    from Utils.process_guard import die_with_parent
+
+    die_with_parent()
+    data_queue.cancel_join_thread()
     print(f"[IMUProcess] Starting, PID: {os.getpid()}")
+    line_count = 0
 
     csv_file = None
     csv_writer = None
@@ -181,12 +186,14 @@ class IMUStreamManager:
         self.smartwatch_stream = smartwatch_stream
         self.PIPE_CSV = "/tmp/emscsv"
 
-        # Multiprocessing components
-        self.data_queue = Queue(maxsize=10)
-        self.running_flag = Value(ctypes.c_bool, True)
+        # Multiprocessing components. Spawn, not fork: forking the
+        # multithreaded GUI process can deadlock the child.
+        self.ctx = mp.get_context("spawn")
+        self.data_queue = self.ctx.Queue(maxsize=10)
+        self.running_flag = self.ctx.Value(ctypes.c_bool, True)
 
         # Reader process
-        self.reader_process = Process(
+        self.reader_process = self.ctx.Process(
             target=imu_reader_process,
             args=(self.PIPE_CSV, self.data_queue, self.running_flag,
                   data_path, smartwatch_stream),
@@ -211,7 +218,10 @@ class IMUStreamManager:
         print("[IMUStreamManager] Stopping...")
 
         # Stop process first
+        from Utils.process_guard import wake_fifo_reader
+
         self.running_flag.value = False
+        wake_fifo_reader(self.PIPE_CSV)  # reader may be blocked in open()
         self.reader_process.join(timeout=3)
 
         if self.reader_process.is_alive():
