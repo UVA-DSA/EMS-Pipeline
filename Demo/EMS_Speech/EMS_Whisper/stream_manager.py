@@ -103,13 +103,23 @@ def _resolve_whisper_assets():
     Resolve the Whisper stream binary/model and runtime parameters from env
     overrides first, then from repo-local defaults.
     """
-    default_binary_path = demo_path(
+    bin_dir = demo_path(
         "EMS_Speech",
         "EMS_Whisper",
         "whisper.cpp_realtime_stream",
         "build",
         "bin",
-        "egosim_stream",
+    )
+    # Prefer the build whose FIFO reader runs on its own thread (whisper
+    # submodule branch `fifo-reader-thread`): it keeps draining audio while
+    # whisper_full() runs, so the WebRTC server never stalls on the pipe.
+    # Falls back to the original binary when that build is absent.
+    # Roll back explicitly with EMS_WHISPER_STREAM_BIN=<bin_dir>/egosim_stream.
+    threaded_binary_path = Path(bin_dir) / "egosim_stream_fifothread"
+    default_binary_path = (
+        threaded_binary_path
+        if threaded_binary_path.exists()
+        else Path(bin_dir) / "egosim_stream"
     )
     default_model_path = demo_path(
         "EMS_Speech",
