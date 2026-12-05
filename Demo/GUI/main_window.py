@@ -332,13 +332,6 @@ class MainWindow(QWidget):
 
         header.addStretch(1)
 
-        self.SaveButton = QPushButton('Save State', self)
-        self.SaveButton.clicked.connect(self.SaveButtonClick)
-        header.addWidget(self.SaveButton)
-        self.GenerateFormButton = QPushButton('Generate Form', self)
-        #self.GenerateFormButton.clicked.connect(self.GenerateFormButtonClick)
-        header.addWidget(self.GenerateFormButton)
-        header.addSpacing(14)
 
         self.PictureBox = self._logo(demo_path("Images", "Logos", "LinkLabLogo.png"), 30)
         header.addWidget(self.PictureBox)
@@ -352,7 +345,7 @@ class MainWindow(QWidget):
         self.ControlPanel.setObjectName("SidebarContents")
         side = QVBoxLayout(self.ControlPanel)
         side.setContentsMargins(0, 0, 4, 0)
-        side.setSpacing(10)
+        side.setSpacing(8)
 
         # ---- data source ----
         source_card = Card("Data Source")
@@ -460,6 +453,19 @@ class MainWindow(QWidget):
         run_row.addWidget(self.StopButton)
         side.addLayout(run_row)
 
+        # ---- session extras (kept for later; disabled for now) ----
+        session_row = QHBoxLayout()
+        session_row.setSpacing(8)
+        self.SaveButton = QPushButton('Save State', self)
+        self.SaveButton.clicked.connect(self.SaveButtonClick)
+        self.SaveButton.setEnabled(False)
+        session_row.addWidget(self.SaveButton)
+        self.GenerateFormButton = QPushButton('Generate Form', self)
+        #self.GenerateFormButton.clicked.connect(self.GenerateFormButtonClick)
+        self.GenerateFormButton.setEnabled(False)
+        session_row.addWidget(self.GenerateFormButton)
+        side.addLayout(session_row)
+
         side.addStretch(1)
 
         self.SidebarScroll = QScrollArea()
@@ -477,7 +483,7 @@ class MainWindow(QWidget):
         form = QFormLayout()
         form.setContentsMargins(0, 4, 0, 0)
         form.setHorizontalSpacing(10)
-        form.setVerticalSpacing(8)
+        form.setVerticalSpacing(6)
         form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
         return form
