@@ -49,38 +49,12 @@ def _enqueue_latest(queue_handle, item):
             pass
 
 
-def _build_status_frame(cv2_module, frame_width, frame_height, title, subtitle):
-    frame = np.zeros((frame_height, frame_width, 3), dtype=np.uint8)
-    frame[:] = (28, 28, 28)
-
-    cv2_module.rectangle(frame, (0, 0), (frame_width, 60), (12, 12, 12), -1)
-    cv2_module.putText(
-        frame,
-        title,
-        (14, 26),
-        cv2_module.FONT_HERSHEY_SIMPLEX,
-        0.62,
-        (255, 255, 255),
-        2,
-        cv2_module.LINE_AA,
-    )
-    cv2_module.putText(
-        frame,
-        subtitle,
-        (14, 50),
-        cv2_module.FONT_HERSHEY_SIMPLEX,
-        0.48,
-        (175, 220, 255),
-        1,
-        cv2_module.LINE_AA,
-    )
-    return frame
-
-
 def vision_reader_process(pipe_path, frame_queue, running_flag, frame_width, frame_height, ml_queue=None):
     """
-    Read raw frames from the display video pipe, add a lightweight overlay,
-    and forward the annotated frames back to the GUI bridge queue.
+    Read raw frames from the display video pipe and forward them to the GUI
+    display queue (and the ML queue). Queue items are (frame, None) for live
+    frames and (kind, info_text) when the stream stalls or disconnects, with
+    kind 'stalled' or 'disconnected'; the display thread paints that screen.
     """
     from Utils.process_guard import die_with_parent
 
@@ -90,12 +64,6 @@ def vision_reader_process(pipe_path, frame_queue, running_flag, frame_width, fra
     if ml_queue is not None:
         ml_queue.cancel_join_thread()
     print(f"[VisionProcess] Starting, PID: {os.getpid()}")
-
-    try:
-        import cv2
-    except ImportError as exc:
-        print(f"[VisionProcess] OpenCV is required for overlay rendering: {exc}")
-        return
 
     expected_bytes = frame_width * frame_height * 3
     frame_count = 0
@@ -142,17 +110,10 @@ def vision_reader_process(pipe_path, frame_queue, running_flag, frame_width, fra
                             f"{PIPE_IDLE_TIMEOUT_SECONDS:.1f}s"
                         )
                         if has_received_stream:
-                            waiting_frame = _build_status_frame(
-                                cv2,
-                                frame_width,
-                                frame_height,
-                                "Video stream stalled",
-                                "Waiting for new video frames...",
-                            )
                             _enqueue_latest(
                                 frame_queue,
                                 (
-                                    waiting_frame,
+                                    "stalled",
                                     "Vision stream stalled\n"
                                     "Waiting for new video frames to resume.",
                                 ),
@@ -167,17 +128,10 @@ def vision_reader_process(pipe_path, frame_queue, running_flag, frame_width, fra
                     if length_bytes is None:
                         print("[VisionProcess] Video pipe closed; waiting for stream to resume")
                         if has_received_stream:
-                            waiting_frame = _build_status_frame(
-                                cv2,
-                                frame_width,
-                                frame_height,
-                                "Waiting for smartglass video...",
-                                "Reconnect the app to resume live video.",
-                            )
                             _enqueue_latest(
                                 frame_queue,
                                 (
-                                    waiting_frame,
+                                    "disconnected",
                                     "Vision stream disconnected\n"
                                     "Waiting for smartglass video to resume.",
                                 ),
@@ -218,17 +172,10 @@ def vision_reader_process(pipe_path, frame_queue, running_flag, frame_width, fra
                     if frame_bytes is None:
                         print("[VisionProcess] Incomplete video frame; waiting for reconnection")
                         if has_received_stream:
-                            waiting_frame = _build_status_frame(
-                                cv2,
-                                frame_width,
-                                frame_height,
-                                "Video stream interrupted",
-                                "Waiting for smartglass video to resume.",
-                            )
                             _enqueue_latest(
                                 frame_queue,
                                 (
-                                    waiting_frame,
+                                    "disconnected",
                                     "Vision stream interrupted\n"
                                     "Waiting for smartglass video to resume.",
                                 ),
@@ -316,6 +263,8 @@ def _make_display_thread():
             self.hud = hud if hud is not None else VideoHud()
             self.is_running = True
             self._last_info_text = None
+            # Stream status screen being shown: (kind, since, size it was painted at).
+            self._status = None
             # (width, height) of the video widget; replaced atomically.
             self._display_size = (DISPLAY_WIDTH, DISPLAY_HEIGHT)
             print("[VisionDisplayThread] Initialized")
@@ -346,7 +295,21 @@ def _make_display_thread():
                 try:
                     frame, info_text = self.frame_queue.get(timeout=0.1)
                 except Exception:
+                    # Keep a status screen fitted to the widget while it resizes.
+                    if self._status is not None and self._status[2] != self._display_size:
+                        self._show_status(self._status[0], self._status[1])
                     continue
+                if isinstance(frame, str):  # 'stalled' / 'disconnected'
+                    try:
+                        same = self._status is not None and self._status[0] == frame
+                        self._show_status(frame, self._status[1] if same else time.time())
+                        if info_text and info_text != self._last_info_text:
+                            self.changeVisInfo.emit(info_text)
+                        self._last_info_text = info_text
+                    except Exception as exc:
+                        print(f"[VisionDisplayThread] Status render error: {exc}")
+                    continue
+                self._status = None
                 try:
                     # Scale once, in this thread, to exactly the size the
                     # widget will paint (aspect preserved) — the GUI thread
@@ -369,13 +332,12 @@ def _make_display_thread():
                     else:
                         image = image.copy()  # detach from the numpy buffer
 
-                    if info_text is None:  # live frame (status frames carry text)
-                        # Painted on the scaled pixels so text stays sharp.
-                        painter = QPainter(image)
-                        try:
-                            self.hud.paint(painter, out_w, out_h)
-                        finally:
-                            painter.end()
+                    # Painted on the scaled pixels so text stays sharp.
+                    painter = QPainter(image)
+                    try:
+                        self.hud.paint(painter, out_w, out_h)
+                    finally:
+                        painter.end()
 
                     self.changePixmap.emit(image)
 
@@ -386,6 +348,18 @@ def _make_display_thread():
                     print(f"[VisionDisplayThread] Frame render error: {exc}")
 
             print("[VisionDisplayThread] Exiting run loop")
+
+        def _show_status(self, kind, since):
+            """Paint the stalled / disconnected screen at the widget's size."""
+            size = self._display_size
+            image = QImage(size[0], size[1], QImage.Format_RGB32)
+            painter = QPainter(image)
+            try:
+                self.hud.paint_status(painter, size[0], size[1], kind, since)
+            finally:
+                painter.end()
+            self._status = (kind, since, size)
+            self.changePixmap.emit(image)
 
     return VisionDisplayThread
 

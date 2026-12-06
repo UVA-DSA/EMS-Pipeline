@@ -76,8 +76,8 @@ QLabel#AppTitle {{
 }}
 QLabel#StatusPill {{
     border: 1px solid {BORDER};
-    border-radius: 11px;
-    padding: 2px 10px;
+    border-radius: 14px;
+    padding: 5px 12px;
     background: {CARD_BG};
     color: {TEXT_MUTED};
     font-weight: 600;
@@ -98,7 +98,7 @@ QLabel#StatusPill[state="warn"] {{
     background: #fdf6e8;
 }}
 QLabel#StatusPill[hasIcon="true"] {{
-    padding-left: 27px;
+    padding-left: 29px;
 }}
 QLabel#StatusPill[state="active"] {{
     color: {ACCENT};

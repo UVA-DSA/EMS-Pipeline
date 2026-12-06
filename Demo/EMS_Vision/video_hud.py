@@ -2,7 +2,8 @@
 Heads-up display drawn on the desktop live preview, styled after the smart
 glasses HUD (Android HudView.kt): bracket boxes with label chips, protocol /
 action lower third with confidence bars, recent actions, CPR quality and a
-LIVE chip.
+LIVE chip. It also paints the screen shown while the video is disconnected
+or stalled (paint_status).
 
 VideoHud holds the state and paints it. Updates arrive from several threads
 (ML client, GUI thread: protocol, CPR manikin, HUD mode); paint() runs in the
@@ -20,7 +21,8 @@ import time
 from collections import deque
 
 from PyQt5.QtCore import QPointF, QRectF, Qt
-from PyQt5.QtGui import QBrush, QColor, QFont, QFontMetricsF, QLinearGradient, QPainter, QPen
+from PyQt5.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QLinearGradient, QPainter, QPainterPath,
+                         QPen, QRadialGradient)
 
 from EMS_Vision import hud_text
 from EMS_Vision.box_tracker import BoxTracker
@@ -47,6 +49,26 @@ CLASS_COLORS = {
     "defib pads": GREEN, "bvm": QColor("#FF8FB1"), "iv needle": QColor("#FFE066"),
 }
 FALLBACK_COLORS = [QColor("#8FD3FF"), QColor("#B8F27C"), QColor("#FFA8D9"), QColor("#FFD27F")]
+
+# Status screen text per (kind, data source); None = any source.
+STATUS_TEXT = {
+    ("disconnected", "smartglass"): (
+        "Smart glasses disconnected",
+        "Reopen the streaming app on the glasses to reconnect.\nLive video comes back on its own."),
+    ("disconnected", "simulator"): (
+        "Simulator video stopped",
+        "Waiting for the simulator stream.\nLive video comes back on its own."),
+    ("disconnected", None): (
+        "Video disconnected",
+        "Waiting for the video stream.\nLive video comes back on its own."),
+    ("stalled", "smartglass"): (
+        "No video from the glasses",
+        "Still connected, but no frames for a few seconds.\nCheck that the glasses app is streaming."),
+    ("stalled", None): (
+        "Video paused",
+        "No new frames for a few seconds.\nWaiting for the stream to resume."),
+}
+STATUS_CHIP = {"disconnected": "Disconnected at", "stalled": "Last frame at"}
 
 
 def _alpha(color, a):
@@ -99,6 +121,7 @@ class VideoHud:
         self._history = deque(maxlen=HISTORY_SIZE)
         self._cpr = None
         self._cpr_at = 0.0
+        self._source = None
         # Fonts are only touched by the painting thread.
         self._fonts = {}
         self._family = None
@@ -112,6 +135,10 @@ class VideoHud:
     def set_mode(self, mode):
         if mode in MODES:
             self._mode = mode
+
+    def set_source(self, source):
+        """Data source key ('smartglass', 'simulator', 'local files'): picks the status text."""
+        self._source = source
 
     def clear(self):
         """New session: forget everything shown."""
@@ -211,6 +238,100 @@ class VideoHud:
             self._draw_chip(painter, EDGE, 18, "LIVE", GREEN, time.strftime("%H:%M:%S"))
         finally:
             painter.restore()
+
+    def paint_status(self, painter, width, height, kind, since):
+        """
+        Full-frame screen for a disconnected ('disconnected') or stalled
+        ('stalled') video stream: icon, title, what to do, and since when.
+        """
+        text = STATUS_TEXT.get((kind, self._source)) or STATUS_TEXT.get((kind, None)) \
+            or STATUS_TEXT[("disconnected", None)]
+        title, detail = text
+        u = min(1.25, max(0.8, height / 480.0))
+        p = painter
+        p.save()
+        try:
+            p.setRenderHint(QPainter.Antialiasing, True)
+            p.setRenderHint(QPainter.TextAntialiasing, True)
+            bg = QRadialGradient(QPointF(width / 2, height * 0.42), max(width, height) * 0.7)
+            bg.setColorAt(0.0, QColor("#1b232c"))
+            bg.setColorAt(1.0, QColor("#0d1116"))
+            p.fillRect(QRectF(0, 0, width, height), QBrush(bg))
+            p.scale(u, u)
+            ref_w, ref_h = width / u, height / u
+
+            title_key, detail_key = (24, QFont.Bold), (15, QFont.Normal)
+            chip_key = (13, QFont.Normal, 0.0, True)
+            text_w = min(ref_w - 48, 520.0)
+            detail_font, detail_fm = self._font(*detail_key)
+            detail_rect = detail_fm.boundingRect(QRectF(0, 0, text_w, 1000),
+                                                 int(Qt.AlignHCenter | Qt.TextWordWrap), detail)
+            icon_r = 40.0
+            block_h = icon_r * 2 + 26 + 30 + 10 + detail_rect.height() + 22 + 28
+            top = max(12.0, (ref_h - block_h) / 2)
+            cx = ref_w / 2
+
+            # Icon: amber badge with a "Wi-Fi off" (disconnected) or pause (stalled) glyph.
+            cy = top + icon_r
+            p.setPen(QPen(_alpha(AMBER, 0.55), 2))
+            p.setBrush(_alpha(AMBER, 0.10))
+            p.drawEllipse(QPointF(cx, cy), icon_r, icon_r)
+            if kind == "stalled":
+                p.setPen(Qt.NoPen)
+                p.setBrush(AMBER)
+                for dx in (-9.0, 4.0):
+                    p.drawRoundedRect(QRectF(cx + dx, cy - 13, 6, 26), 2.5, 2.5)
+            else:
+                self._wifi_off(p, cx, cy)
+
+            # Title, what to do, since when.
+            y = cy + icon_r + 26
+            title_font, title_fm = self._font(*title_key)
+            p.setFont(title_font)
+            p.setPen(WHITE)
+            p.drawText(QRectF(cx - text_w / 2, y, text_w, 30), Qt.AlignHCenter | Qt.AlignVCenter,
+                       title_fm.elidedText(title, Qt.ElideRight, text_w))
+            y += 30 + 10
+            p.setFont(detail_font)
+            p.setPen(GREY)
+            p.drawText(QRectF(cx - text_w / 2, y, text_w, detail_rect.height() + 2),
+                       Qt.AlignHCenter | Qt.TextWordWrap, detail)
+            y += detail_rect.height() + 22
+
+            chip = f"{STATUS_CHIP.get(kind, 'Since')} {time.strftime('%H:%M:%S', time.localtime(since))}"
+            chip_w = self._font(*chip_key)[1].horizontalAdvance(chip) + 40
+            rect = QRectF(cx - chip_w / 2, y, chip_w, 28)
+            p.setPen(QPen(_alpha(AMBER, 0.45), 1.2))
+            p.setBrush(_alpha(AMBER, 0.08))
+            p.drawRoundedRect(rect, 14, 14)
+            p.setPen(Qt.NoPen)
+            p.setBrush(AMBER)
+            p.drawEllipse(QPointF(rect.left() + 15, rect.center().y()), 4, 4)
+            self._text(p, rect.left() + 26, rect.center().y(), chip, chip_key, SOFT_WHITE)
+        finally:
+            p.restore()
+
+    @staticmethod
+    def _wifi_off(p, cx, cy):
+        """Wi-Fi symbol (three arcs and a dot) struck through, centred on (cx, cy)."""
+        ox, oy = cx, cy + 11  # the arcs' common centre (the dot), so the glyph is centred
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(AMBER, 3.4, Qt.SolidLine, Qt.RoundCap))
+        for r in (8.0, 15.0, 22.0):
+            path = QPainterPath()
+            rect = QRectF(ox - r, oy - r, 2 * r, 2 * r)
+            path.arcMoveTo(rect, 45)
+            path.arcTo(rect, 45, 90)
+            p.drawPath(path)
+        p.setPen(Qt.NoPen)
+        p.setBrush(AMBER)
+        p.drawEllipse(QPointF(ox, oy), 3.0, 3.0)
+        # The strike: a gap in the badge colour under an amber line, so it reads over the arcs.
+        a, b = QPointF(cx - 17, cy - 15), QPointF(cx + 17, cy + 15)
+        p.setPen(QPen(QColor("#2e302d"), 8.0, Qt.SolidLine, Qt.RoundCap))
+        p.drawLine(a, b)
+        p.setPen(QPen(AMBER, 3.4, Qt.SolidLine, Qt.RoundCap))
+        p.drawLine(a, b)
 
     # ---- helpers --------------------------------------------------------
     def _font(self, px, weight=QFont.Normal, spacing_em=0.0, mono=False):

@@ -253,7 +253,7 @@ class MainWindow(QWidget):
         self._set_initial_geometry()
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(14, 10, 14, 14)
+        root.setContentsMargins(16, 16, 16, 14)
         root.setSpacing(10)
         root.addLayout(self._build_header())
 
@@ -375,6 +375,7 @@ class MainWindow(QWidget):
     def _build_header(self):
         header = QHBoxLayout()
         header.setSpacing(10)
+        header.setContentsMargins(2, 0, 2, 8)  # room between the header and the cards
 
         self.MainLabel = QLabel('CognitiveEMS')
         self.MainLabel.setObjectName("AppTitle")
@@ -1332,6 +1333,7 @@ class MainWindow(QWidget):
 
         # Get data source and configuration
         source = self._current_source()
+        self.video_hud.set_source(source)  # wording of the disconnected screen
         config = {}
 
         if source == "simulator":

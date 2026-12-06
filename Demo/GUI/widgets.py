@@ -131,7 +131,7 @@ class StatusPill(QLabel):
     clicked = pyqtSignal()
 
     ICON_SIZE = 12
-    ICON_LEFT = 10  # = QSS border + left padding of a pill without an icon
+    ICON_LEFT = 12  # = left padding of a pill without an icon (theme.py)
 
     def __init__(self, text="", state="neutral", parent=None, icon=None):
         super().__init__(text, parent)
