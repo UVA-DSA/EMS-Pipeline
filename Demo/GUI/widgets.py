@@ -65,7 +65,7 @@ class Card(QFrame):
 def draw_icon(painter, kind, rect, color):
     """
     Small line icons drawn in `color` (so they follow the pill's state colour):
-    globe, bluetooth, usb, wave. `rect` is a square QRectF.
+    globe, bluetooth, usb, wave, server. `rect` is a square QRectF.
     """
     s = rect.width() / 12.0
 
@@ -102,6 +102,17 @@ def draw_icon(painter, kind, rect, color):
         path.lineTo(pt(9.2, 4.8))
         path.lineTo(pt(9.2, 3.6))
         path.addEllipse(QRectF(pt(4.9, 9.4), pt(7.1, 11.6)))
+    elif kind == "server":
+        path.addRoundedRect(QRectF(pt(1.0, 1.2), pt(11.0, 5.4)), 1.2 * s, 1.2 * s)
+        path.addRoundedRect(QRectF(pt(1.0, 6.6), pt(11.0, 10.8)), 1.2 * s, 1.2 * s)
+        path.moveTo(pt(3.2, 3.3))
+        path.lineTo(pt(3.3, 3.3))
+        path.moveTo(pt(3.2, 8.7))
+        path.lineTo(pt(3.3, 8.7))
+        path.moveTo(pt(5.8, 3.3))
+        path.lineTo(pt(8.8, 3.3))
+        path.moveTo(pt(5.8, 8.7))
+        path.lineTo(pt(8.8, 8.7))
     elif kind == "wave":
         path.moveTo(pt(0.6, 6.5))
         for x, y in ((3.0, 6.5), (4.6, 2.0), (7.2, 10.6), (8.8, 6.5), (11.4, 6.5)):
@@ -114,7 +125,10 @@ class StatusPill(QLabel):
     """
     Rounded status label. States: neutral, good, warn, bad, active.
     Optional leading icon (see draw_icon), tinted with the text colour.
+    set_clickable(True) shows a hand cursor and emits clicked() on click.
     """
+
+    clicked = pyqtSignal()
 
     ICON_SIZE = 12
     ICON_LEFT = 10  # = QSS border + left padding of a pill without an icon
@@ -151,6 +165,16 @@ class StatusPill(QLabel):
             self.style().unpolish(self)
             self.style().polish(self)
         self.update()
+
+    def set_clickable(self, clickable):
+        self._clickable = bool(clickable)
+        self.setCursor(Qt.PointingHandCursor if clickable else Qt.ArrowCursor)
+
+    def mouseReleaseEvent(self, event):
+        super().mouseReleaseEvent(event)
+        if getattr(self, "_clickable", False) and event.button() == Qt.LeftButton \
+                and self.rect().contains(event.pos()):
+            self.clicked.emit()
 
     def paintEvent(self, event):
         super().paintEvent(event)

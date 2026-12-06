@@ -354,11 +354,26 @@ nvidia-smi
 The CUDA version shown by `nvidia-smi` is the maximum CUDA runtime supported by the host driver. If the container reports that the NVIDIA driver is too old, update the host NVIDIA driver or use an older compatible image tag.
 
 ```bash
-# Pull the prebuilt image
+# Pull the prebuilt image (about 10 GB)
 docker pull keshara2032/egoems-inference-server:latest
+```
 
-# Start the container (requires NVIDIA GPU)
-docker run --gpus all -p 8000:8000 keshara2032/egoems-inference-server:latest
+**The GUI starts the container for you.** On launch it checks the server
+and, if it isn't running, runs it in the background (no sudo needed once your
+user is in the `docker` group). The header's **Inference** pill shows its
+state: blue while starting (about 15-20 s on a warm machine), green when
+`/health` answers, red if it stopped or failed (hover for the reason, click to
+start it again). The container is left running when the GUI closes, so the
+next launch is instant; stop it yourself with
+`docker stop egoems-inference-server` to free the GPU. A server you started by
+hand on port 8000 is detected and left alone. Set `EMS_INFERENCE_AUTOSTART=0`
+to only show the status (also: `EMS_INFERENCE_IMAGE`,
+`EMS_INFERENCE_CONTAINER`).
+
+To start it manually instead (requires NVIDIA GPU):
+
+```bash
+docker run -d --rm --gpus all --name egoems-inference-server -p 8000:8000 keshara2032/egoems-inference-server:latest
 ```
 
 Verify it is running:
@@ -596,6 +611,9 @@ If missing, build it (see Installation step 5). If the submodule directory is em
 If you see `[WhisperProcess] Error reading transcript: string index out of range`, this is caused by a malformed token (e.g. `--` or `...`) passing through `_normalize_numbers`. Update `Demo/IO/stream_manager.py` to the latest version.
 
 ### Vision container not reachable
+
+Hover the **Inference** pill in the GUI header for the reason; the container's
+last log lines are also printed to the terminal. Or check by hand:
 
 ```bash
 curl http://localhost:8000/health

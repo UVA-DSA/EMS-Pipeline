@@ -49,6 +49,7 @@ from EMS_Agent.protocol_manager import ProtocolManager
 from EMS_Speech.EMS_GSpeech.stream_manager import GoogleSpeechStreamManager
 from EMS_Speech.EMS_Whisper.stream_manager import SpeechProcessManager
 from GUI.imu_stream import IMUStreamManager
+from GUI.inference_server import InferenceServerMonitor
 from GUI.manikin_stream import ManikinStreamManager, SOURCE_LABELS as MANIKIN_SOURCE_LABELS
 from GUI.cpr_widgets import CprMetricTile, CprWaveformView
 from EMS_CPR.cpr_session import depth_feedback, rate_feedback
@@ -282,10 +283,13 @@ class MainWindow(QWidget):
         self.internet_check_thread.internet_status_signal.connect(self.update_internet_status)
         self.internet_check_thread.start()
 
-        threading.Thread(
-            target=VideoMLClient.warmup_static,
-            daemon=True
-        ).start()
+        # Inference server: started in the background if it isn't running
+        # (left running on close). Warm-up runs once it answers.
+        self._inference_state = None
+        self._inference_warmed = False
+        self.inference_monitor = InferenceServerMonitor()
+        self.inference_monitor.statusChanged.connect(self._on_inference_status)
+        self.inference_monitor.start()
         self.start_video_audio_imu_processes()
 
     # ================================================================== Layout ==================================================================
@@ -334,6 +338,10 @@ class MainWindow(QWidget):
         self.InternetAvailLabel = StatusPill("Checking internet…", "neutral", icon="globe")
         self.InternetAvailLabel.setToolTip("Internet connectivity (needed for Google Speech)")
         header.addWidget(self.InternetAvailLabel)
+        self.InferencePill = StatusPill("Inference: checking…", "neutral", icon="server")
+        self.InferencePill.setToolTip("Vision inference server (Docker)")
+        self.InferencePill.clicked.connect(self._on_inference_pill_clicked)
+        header.addWidget(self.InferencePill)
         # Shown only while the Manikin modality is ticked.
         self.ManikinPill = StatusPill("Manikin idle", "neutral", icon="bluetooth")
         self.ManikinPill.setToolTip("CPR manikin connection")
@@ -1335,6 +1343,56 @@ class MainWindow(QWidget):
 
 
 
+    # ---- inference server ----------------------------------------------------
+    # state -> (pill text, pill state, clickable)
+    INFERENCE_STATES = {
+        "checking": ("Inference: checking…", "neutral", False),
+        "ready": ("Inference ready", "good", False),
+        "starting": ("Inference starting…", "active", False),
+        "slow": ("Inference not responding", "warn", True),
+        "stopped": ("Inference stopped", "bad", True),
+        "error": ("Inference failed", "bad", True),
+        "docker_down": ("Docker not running", "bad", False),
+        "no_permission": ("Docker: no permission", "bad", False),
+        "docker_missing": ("Docker not installed", "bad", False),
+    }
+
+    @pyqtSlot(dict)
+    def _on_inference_status(self, status):
+        state = status.get("state", "checking")
+        detail = status.get("detail", "")
+        text, pill_state, clickable = self.INFERENCE_STATES.get(state, (f"Inference: {state}", "warn", True))
+        self.InferencePill.set_state(text, pill_state)
+        self.InferencePill.set_clickable(clickable)
+        tip = f"Vision inference server (Docker)\n{text}" + (f": {detail}" if detail else "")
+        if clickable:
+            tip += "\nClick to start it."
+        self.InferencePill.setToolTip(tip)
+
+        if state == self._inference_state:
+            return
+        previous, self._inference_state = self._inference_state, state
+        if state == "ready":
+            took = f" (started in {status['startup_s']:.0f} s)" if status.get("startup_s") else ""
+            self.UpdateMsgBox([f"Inference server ready{took}"])
+            if not self._inference_warmed:
+                self._inference_warmed = True
+                threading.Thread(target=VideoMLClient.warmup_static, daemon=True).start()
+        elif state == "starting" and previous != "starting":
+            self.UpdateMsgBox([f"Inference server: {detail}"])
+        elif state in ("stopped", "error", "slow", "docker_down", "no_permission", "docker_missing"):
+            self.UpdateMsgBox([f"Inference server: {detail or text}"])
+            if status.get("log"):
+                print(f"[Inference] container log:\n{status['log']}")
+
+    @pyqtSlot()
+    def _on_inference_pill_clicked(self):
+        if self._inference_state in ("stopped", "error", "slow"):
+            self.UpdateMsgBox(["Inference server: starting…"])
+            self.InferencePill.set_state("Inference starting…", "active")
+            self.InferencePill.set_clickable(False)
+            self.inference_monitor.request_start()
+
     # ---- CPR manikin ---------------------------------------------------------
     MANIKIN_ICONS = {"ble": "bluetooth", "serial": "usb", "sim": "wave"}
 
@@ -1666,7 +1724,8 @@ class MainWindow(QWidget):
         self._begin_close_shutdown()
 
     def _begin_close_shutdown(self):
-        steps = [("Stopping internet monitor…", self.internet_check_thread.stop)]
+        steps = [("Stopping internet monitor…", self.internet_check_thread.stop),
+                 ("Stopping inference monitor…", self.inference_monitor.stop)]
         steps += self._take_source_stop_steps() + self._take_pipeline_stop_steps()
         steps.append(("Cleaning up leftover processes…", _sweep_leftover_children))
         self._run_steps_async(steps, self._finish_close, self._set_shutdown_message)
