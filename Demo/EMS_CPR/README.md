@@ -1,26 +1,113 @@
-# EMS CPR Depth Sensor
+# EMS CPR Manikin
 
-This module contains the Arduino firmware and Python interface for reading CPR
-compression depth from a VL6180 distance sensor embedded in a manikin.
+CPR rate and depth from a manikin with a VL6180X time-of-flight sensor under
+the chest, in CognitiveEMS and on the smart glasses. Two sensor builds work:
 
-The code is intentionally isolated from the GUI for now. It can record raw CPR
-sensor readings to CSV and publish the same normalized samples to named pipes so
-future GUI/process integrations can consume CPR data the same way the demo
-already consumes video, audio, and IMU streams.
+- **Wireless manikin** (Bluetooth LE): XIAO nRF52840 firmware and the
+  standalone visualizer live in the
+  [Wireless-CPR-Manikin](https://github.com/UVA-DSA/Wireless-CPR-Manikin) repo (Farjan Ahmed).
+- **Arduino** (USB serial): `arduino/vl6180_cpr_depth/`.
 
-## Layout
+## Using it in CognitiveEMS
 
-```text
-Demo/EMS_CPR/
-├── __init__.py
-├── cpr_depth_reader.py
-├── cpr_data_visualizer.py
-└── arduino/
-    └── vl6180_cpr_depth/
-        └── vl6180_cpr_depth.ino
-```
+1. **Calibrate first** in the manikin's standalone app
+   (`Wireless-CPR-Manikin/Python-EMS/visualizer/cpr_data_visualizer.py`),
+   with nothing on the chest. Every calibration is saved with a timestamp to
+   `~/.config/cpr-manikin/calibrations.jsonl`. **Close that app afterwards**:
+   the manikin accepts one Bluetooth connection at a time.
+2. In CognitiveEMS, tick **Manikin** under Modalities and pick the
+   **Manikin link**: Bluetooth, Arduino (USB) or Simulator.
+3. Press **Start**. The manikin connects on its own and reconnects on its own;
+   the header pill shows the link (hover it for samples/s, packet loss, RSSI,
+   reconnect count). Stop/close always ends the connection within a few seconds.
 
-## Serial Input
+The CPR Manikin card shows the depth waveform (deeper is lower; green band =
+5-6 cm), rate and depth tiles with Red Cross feedback (100-120/min, 5-6 cm),
+the compression count, and how old the calibration is. It warns in amber if
+there is no calibration (a 92 mm default baseline is used: detection still
+works because depth is measured peak to valley, but the waveform may sit
+off zero).
+
+### What reaches the smart glasses
+
+Rate and depth go to the glasses only while CPR is really happening:
+the link is streaming, at least 3 compressions in a row, rate 40-200/min and
+depth 0.5-9 cm. The idle sensor, a single bump, or a stalled link send
+nothing; the HUD panel hides ~3 s after the last update. Updates are sent at
+2 Hz as `{"type":"cpr","cpr":{"rate":112.0,"depth":5.4,"count":17}}`
+(depth in cm, count = compressions in the current set) through
+`IO/cpr_engine.py` and the WebRTC data channel.
+
+Rate is the median interval of the current set only; a set ends after a gap
+of more than 1.5 s (or 2.5 x the interval), so after the pause for breaths the
+rate isn't mixed with the previous set.
+
+### Recorded data
+
+With data collection on for the manikin (`--datacollect 1`, or
+`--streams manikin`), each run writes `<session>/manikindata/`:
+
+| File | Content |
+|---|---|
+| `samples.csv` | every sample: host time, arrival, device time, sequence, range, RSSI, node TX drops, connection number, plausible |
+| `compressions.csv` | each detected compression: time, depth, rate, position in set, total |
+| `published.csv` | what was sent to the glasses |
+| `link_events.csv` | every connection state change with its reason |
+| `calibration.json` | the calibration used |
+
+## Bluetooth connection: what is handled
+
+All in `manikin_link.py`, running in its own process (`manikin_process.py`)
+so a stuck Bluetooth stack can never freeze the GUI.
+
+| Situation | What happens |
+|---|---|
+| Manikin off / out of range | keeps scanning; pill "Searching for manikin…" |
+| Connection drops | reconnects to the same address first, retry backoff 0.5 → 5 s, never gives up |
+| Connected but no data (link degraded) | "no data" warning after 1 s, forced reconnect after 2.5 s (before the firmware's 4 s supervision timeout) |
+| Previous run crashed and BlueZ still holds the connection (the manikin stops advertising) | on start, and after every 3 failed searches, the stale connection is released over D-Bus |
+| Bluetooth turned off / no adapter / bluetoothd down | pill "Bluetooth off" with the reason; resumes by itself when it's back |
+| A BlueZ call hangs | every call has a timeout; stop escalates to SIGTERM then SIGKILL |
+| GUI crashes or is killed | the manikin process gets SIGTERM from the kernel and disconnects cleanly |
+
+The Arduino link auto-detects the port (`/dev/serial/by-id/*arduino*`, then
+`ttyACM*`, `ttyUSB*`), survives unplug/replug, and needs no pyserial.
+
+Overrides (environment variables):
+
+| Variable | Effect |
+|---|---|
+| `EMS_MANIKIN_SOURCE` | default link: `ble`, `serial` or `sim` |
+| `EMS_MANIKIN_ADDRESS` | only connect to this Bluetooth address (several manikins around) |
+| `EMS_MANIKIN_PORT` | serial port instead of auto-detect |
+| `EMS_MANIKIN_SIM_FAULTS` | simulator faults: `drops`, `stall`, `noise` (comma-separated) |
+| `CPR_CALIBRATION_DIR` | calibration store folder |
+
+## Testing without hardware
+
+Pick **Simulator** as the link: 50 Hz samples in Bluetooth-like bursts, looping
+idle time (with one accidental bump that must not count), 30 compressions
+and a pause, at good / too slow and shallow / too fast and deep settings.
+`EMS_MANIKIN_SIM_FAULTS=drops,stall,noise` adds packet loss, disconnects every
+40 s, 4 s stalls every 30 s and junk readings, to exercise the reconnect path.
+
+## Files
+
+| File | Owns |
+|---|---|
+| `manikin_link.py` | BLE, serial and simulated links; reconnect logic; `DeviceClock` |
+| `manikin_process.py` | the process: plausibility, tracking, validity gate, GUI messages, glasses feed, recording |
+| `cpr_calibration.py` | saved calibrations (identical copy in Wireless-CPR-Manikin) |
+| `cpr_tracking.py`, `cpr_session.py` | vendored from Wireless-CPR-Manikin @8ca523e (compression detection, Red Cross feedback); change them there first |
+| `cpr_depth_reader.py`, `cpr_data_visualizer.py` | original Arduino tools (below); `parse_arduino_line` is used by the serial link |
+| `../GUI/manikin_stream.py`, `../GUI/cpr_widgets.py` | GUI side: process manager, waveform and tiles |
+
+## Standalone Arduino tools
+
+The original Arduino reader and visualizer still work on their own. They need
+`pyserial` (and `pyqtgraph` for the visualizer), which CognitiveEMS doesn't.
+
+### Serial Input
 
 The Arduino sketch prints startup/status messages, then emits one reading about
 every 20 ms.
@@ -45,7 +132,7 @@ No convergence:Seq:43
 
 The Python reader normalizes error/status samples with `range_mm = -1`.
 
-## Normalized Data Contract
+### Normalized Data Contract
 
 CSV files and CPR named pipes use newline-terminated UTF-8 CSV text:
 
@@ -62,7 +149,7 @@ Timestamp (ns),Range (mm),Sequence
 The named pipes do not include a header, matching the existing demo stream
 pattern where pipe consumers receive only live data rows.
 
-## Named Pipes
+### Named Pipes
 
 The CPR reader defines two pipe paths:
 
@@ -78,7 +165,7 @@ format.
 Unlike the existing SRT receiver, CPR pipe setup currently lives inside this
 module so the GUI code does not need to change yet.
 
-## Python Usage
+### Python Usage
 
 Install the CPR reader and visualizer dependencies in the demo environment if
 needed:
@@ -148,7 +235,7 @@ recorder.set_save_enabled(False)  # keep reading/publishing, stop saving CSV row
 recorder.set_save_enabled(True)   # resume saving rows to the same session CSV
 ```
 
-## CPR Data Visualizer
+### CPR Data Visualizer
 
 `cpr_data_visualizer.py` is a standalone PyQt5/pyqtgraph GUI that reads CPR
 samples from `/tmp/emscpr`, plots compression depth over time, and displays:
@@ -199,16 +286,3 @@ recorder = ArduinoVL6180Recorder(
 recorder.start_recording()
 recorder.start()
 ```
-
-## Future GUI Integration
-
-When CPR depth is added to the GUI, the reader side should mirror the existing
-IMU pattern:
-
-- open `/tmp/emscpr` as a text FIFO
-- read one newline-terminated CSV row at a time
-- parse `timestamp_ns,range_mm,sequence`
-- calculate compression depth from the calibrated resting baseline
-- display or process the resulting depth samples
-
-No GUI files are changed by this module yet.
