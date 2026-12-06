@@ -63,6 +63,7 @@ from IO import srt_receiver as sim_seb
 from IO.local_file_sampler import LocalFileSamplerProcess
 from IO.bbox_engine import reset_bbox_engine
 from IO.feedback_engine import reset_feedback_engine
+from IO.cpr_engine import reset_cpr_engine
 
 from EMS_Vision.video_ml_client import VideoMLClient
 
@@ -724,6 +725,7 @@ class MainWindow(QWidget):
     def start_video_audio_imu_processes(self):
         reset_bbox_engine()
         reset_feedback_engine()
+        reset_cpr_engine()
         sim_seb.setup_pipes()
 
         self.VideoProcess = VisionStreamManager(data_path, videostream)

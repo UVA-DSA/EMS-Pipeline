@@ -28,6 +28,10 @@ try:
     from IO.feedback_engine import FeedbackBroker, build_feedback_payload
 except ImportError:
     from feedback_engine import FeedbackBroker, build_feedback_payload
+try:
+    from IO.cpr_engine import CPRBroker
+except ImportError:
+    from cpr_engine import CPRBroker
 
 logging.basicConfig(level=logging.INFO)
 
@@ -37,6 +41,7 @@ audio_tasks = set()
 data_tasks = set()
 bbox_broker = BBoxBroker()
 feedback_broker = FeedbackBroker()
+cpr_broker = CPRBroker()
 
 HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8080"))
@@ -920,6 +925,27 @@ async def send_bbox_updates(channel):
         logging.info(f"DataChannel sender stopped: {exc}")
 
 
+async def send_cpr_updates(channel):
+    """Forward manikin CPR quality to the glasses ({"type":"cpr",...}).
+
+    The manikin process only publishes during real compressions, and the
+    broker drops updates older than 2 s, so idle or stale values never go out.
+    """
+    last_version = cpr_broker.current_version
+    try:
+        while channel.readyState == "open":
+            await asyncio.sleep(0.1)
+            version = cpr_broker.current_version
+            if version <= last_version:
+                continue
+            last_version = version
+            payload = cpr_broker.current_payload()
+            if payload is not None:
+                channel.send(json.dumps(payload))
+    except Exception as exc:
+        logging.info(f"CPR sender stopped: {exc}")
+
+
 async def send_mock_bboxes(channel):
     frame_id = 0
     try:
@@ -967,6 +993,10 @@ def attach_datachannel_handlers(channel):
             task = asyncio.create_task(send_mock_feedback(channel))
         else:
             task = asyncio.create_task(send_feedback_updates(channel))
+        data_tasks.add(task)
+        task.add_done_callback(data_tasks.discard)
+
+        task = asyncio.create_task(send_cpr_updates(channel))
         data_tasks.add(task)
         task.add_done_callback(data_tasks.discard)
 
@@ -1103,6 +1133,8 @@ async def on_startup(app):
             feedback_broker.current_feedback,
         )
 
+    await cpr_broker.start()
+
 
 async def on_shutdown(app):
     logging.info("Shutting down")
@@ -1112,6 +1144,7 @@ async def on_shutdown(app):
         await bbox_broker.stop()
     if not SEND_MOCK_FEEDBACK:
         await feedback_broker.stop()
+    await cpr_broker.stop()
 
 
 def main():
