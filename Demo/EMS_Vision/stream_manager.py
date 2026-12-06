@@ -20,8 +20,6 @@ PIPE_IDLE_TIMEOUT_SECONDS = 5.0
 # cushion so brief inference hiccups don't drop activity frames.
 DISPLAY_QUEUE_MAX_FRAMES = 2
 ML_QUEUE_MAX_FRAMES = 4
-# Hide detection boxes if no fresh DETR result arrived within this window.
-OVERLAY_BOX_MAX_AGE_SECONDS = 1.0
 
 
 def _read_exactly(pipe_handle, n_bytes, idle_timeout_seconds=None, on_idle=None):
@@ -295,28 +293,29 @@ def _make_display_thread():
     Lazily create the Qt bridge so the spawned process does not need to import
     PyQt at module import time.
     """
-    import threading
 
     from PyQt5.QtCore import QThread, Qt, pyqtSignal
-    from PyQt5.QtGui import QImage
+    from PyQt5.QtGui import QImage, QPainter
+
+    from EMS_Vision.video_hud import VideoHud
 
     class VisionDisplayThread(QThread):
         """
-        Owns the video widget: shows every live frame and draws the most
-        recent ML results (boxes + activity) on top. ML results arrive
-        asynchronously via set_overlay(), at whatever rate inference runs.
+        Owns the video widget: shows every live frame with the HUD (ML
+        boxes, action, protocol, CPR) painted on top. ML results arrive
+        asynchronously via set_overlay(), at whatever rate inference runs;
+        the HUD animates at the video frame rate.
         """
 
         changePixmap = pyqtSignal(QImage)
         changeVisInfo = pyqtSignal(str)
 
-        def __init__(self, frame_queue):
+        def __init__(self, frame_queue, hud=None):
             super().__init__()
             self.frame_queue = frame_queue
+            self.hud = hud if hud is not None else VideoHud()
             self.is_running = True
             self._last_info_text = None
-            self._overlay_lock = threading.Lock()
-            self._overlay = None
             # (width, height) of the video widget; replaced atomically.
             self._display_size = (DISPLAY_WIDTH, DISPLAY_HEIGHT)
             print("[VisionDisplayThread] Initialized")
@@ -330,8 +329,7 @@ def _make_display_thread():
 
         def set_overlay(self, overlay):
             """Thread-safe; called from the ML client thread."""
-            with self._overlay_lock:
-                self._overlay = overlay
+            self.hud.update_ml(overlay)
 
         def stop(self):
             print("[VisionDisplayThread] Stopping...")
@@ -339,41 +337,6 @@ def _make_display_thread():
             self.quit()
             self.wait()
             print("[VisionDisplayThread] Stopped")
-
-        def _draw_overlay(self, cv2, frame, scale):
-            """Draw the latest ML results in place on a BGRA display frame.
-            Box coordinates are in source-frame pixels; `scale` maps them
-            onto the (already resized) display frame."""
-            with self._overlay_lock:
-                overlay = self._overlay
-            if overlay is None:
-                return
-
-            # Text/header grow a little on large previews so they stay legible.
-            k = min(2.0, max(1.0, frame.shape[0] / 360.0))
-            header_h = int(44 * k)
-            font_scale = 0.45 * k
-            thickness = max(1, int(round(k)))
-
-            if time.monotonic() - overlay.get("boxes_at", 0.0) <= OVERLAY_BOX_MAX_AGE_SECONDS:
-                for box, text in overlay.get("boxes", ()):
-                    x1, y1, x2, y2 = (int(round(v * scale)) for v in box)
-                    cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 220, 0, 255), 2)
-                    cv2.putText(
-                        # keep labels clear of the header bar
-                        frame, text, (x1, max(header_h + 16, y1 - 8)),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.5 * k, (0, 220, 0, 255), thickness, cv2.LINE_AA,
-                    )
-
-            cv2.rectangle(frame, (0, 0), (frame.shape[1], header_h), (20, 20, 20, 255), -1)
-            cv2.putText(
-                frame, f"Video ML | {time.strftime('%H:%M:%S')}", (10, int(18 * k)),
-                cv2.FONT_HERSHEY_SIMPLEX, font_scale, (255, 255, 255, 255), thickness, cv2.LINE_AA,
-            )
-            cv2.putText(
-                frame, f"Activity: {overlay.get('activity', '')}", (10, int(36 * k)),
-                cv2.FONT_HERSHEY_SIMPLEX, font_scale, (125, 255, 125, 255), thickness, cv2.LINE_AA,
-            )
 
         def run(self):
             print("[VisionDisplayThread] Started")
@@ -407,13 +370,12 @@ def _make_display_thread():
                         image = image.copy()  # detach from the numpy buffer
 
                     if info_text is None:  # live frame (status frames carry text)
-                        # Draw on the scaled pixels so text stays sharp.
-                        ptr = image.bits()
-                        ptr.setsize(image.byteCount())
-                        canvas = np.frombuffer(ptr, np.uint8).reshape(
-                            out_h, image.bytesPerLine() // 4, 4
-                        )
-                        self._draw_overlay(cv2, canvas, scale)
+                        # Painted on the scaled pixels so text stays sharp.
+                        painter = QPainter(image)
+                        try:
+                            self.hud.paint(painter, out_w, out_h)
+                        finally:
+                            painter.end()
 
                     self.changePixmap.emit(image)
 
@@ -434,7 +396,7 @@ class VisionStreamManager:
     display bridge for the GUI.
     """
 
-    def __init__(self, data_path, videostream_enabled):
+    def __init__(self, data_path, videostream_enabled, hud=None):
         self.data_path = data_path
         self.videostream_enabled = videostream_enabled
         self.pipe_video = PIPE_VIDEO
@@ -459,7 +421,7 @@ class VisionStreamManager:
         )
 
         display_thread = _make_display_thread()
-        self.display_thread = display_thread(self.frame_queue)
+        self.display_thread = display_thread(self.frame_queue, hud)
         print("[VisionStreamManager] Initialized")
 
     def start(self):
@@ -500,6 +462,10 @@ class VisionStreamManager:
     def set_overlay(self, overlay):
         """Latest ML results to draw on the live preview (thread-safe)."""
         self.display_thread.set_overlay(overlay)
+
+    @property
+    def hud(self):
+        return self.display_thread.hud
 
     def set_display_size(self, width, height):
         """Size of the GUI video widget; frames are scaled to fit it."""

@@ -11,7 +11,8 @@ Rates:
   - DETR object detection runs at DETR_TARGET_HZ (default 10 Hz).
 
 Signals:
-  - overlayUpdated (dict)  -> VisionStreamManager.set_overlay (DirectConnection)
+  - overlayUpdated (dict)  -> VisionStreamManager.set_overlay (DirectConnection),
+                              drawn by the preview HUD (EMS_Vision/video_hud.py)
   - activityResult (str)   -> VisionInformation box text (emitted on change)
 """
 import os
@@ -58,8 +59,12 @@ def _opencv():
     return cv2
 
 
-def _overlay_boxes(detections):
-    """Display-ready boxes for the live preview: [((x1, y1, x2, y2), text)]."""
+def _overlay_boxes(detections, frame_shape):
+    """Boxes for the live preview HUD: [(label, score, (x1, y1, x2, y2))],
+    coordinates normalized to the frame."""
+    if frame_shape is None or len(frame_shape) < 2:
+        return []
+    frame_h, frame_w = float(frame_shape[0]), float(frame_shape[1])
     boxes = []
     for det in detections or []:
         if is_excluded_bbox_label(det.get("label")):
@@ -68,12 +73,12 @@ def _overlay_boxes(detections):
         if len(box) != 4:
             continue
         try:
-            x1, y1, x2, y2 = [int(round(float(v))) for v in box]
+            x1, y1, x2, y2 = [float(v) for v in box]
             score = float(det.get("score", 0.0))
         except (TypeError, ValueError):
             continue
         label = normalize_bbox_label(det.get("label", "?")) or "?"
-        boxes.append(((x1, y1, x2, y2), f"{label} {score:.2f}"))
+        boxes.append((label, score, (x1 / frame_w, y1 / frame_h, x2 / frame_w, y2 / frame_h)))
     return boxes
 
 
@@ -89,7 +94,6 @@ class VideoMLClient(QThread):
         self._last_frame_received_at = None
         self._last_idle_log_at = 0.0
         self._last_published_action_feedback = None
-        self._last_act_line = "buffering..."
         self._last_activity_text = None
         self._last_activity_emit_at = 0.0
         # Latest DETR results, reused by the frames between DETR runs.
@@ -325,7 +329,7 @@ class VideoMLClient(QThread):
                     self._det_line = f"DETR unavailable ({e})"
                 finally:
                     detr_ms = (time.monotonic() - detr_started) * 1000.0
-                self._overlay_boxes = _overlay_boxes(self._detections)
+                self._overlay_boxes = _overlay_boxes(self._detections, frame.shape)
                 self._boxes_at = time.monotonic()
                 # Only publish to the glasses when there is a new result.
                 self._bbox_publisher.publish(self._frame_id, self._bbox_boxes)
@@ -365,19 +369,14 @@ class VideoMLClient(QThread):
             except Exception:
                 pass
 
-            # Only update the sticky overlay text when we got a confident
-            # activity result; otherwise keep showing the last one so the
-            # overlay doesn't fall back to "buffering..." or "Not confident"
-            # between predictions.
-            if isinstance(activity, dict) and action_feedback:
-                self._last_act_line = action_feedback
-
-            # Hand the latest results to the live preview (drawn on every
+            # Hand the latest results to the live preview HUD (drawn on every
             # displayed frame) and update the info box only when it changes.
+            # "action" is this frame's raw result: the HUD ignores "Not
+            # confident" itself, so a stale action can dim.
             self.overlayUpdated.emit({
                 "boxes": self._overlay_boxes,
                 "boxes_at": self._boxes_at,
-                "activity": self._last_act_line,
+                "action": action_feedback,
             })
             activity_text = (
                 f"[Video ML @ {time.strftime('%H:%M:%S')}]\n"

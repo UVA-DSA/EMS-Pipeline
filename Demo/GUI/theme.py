@@ -295,6 +295,35 @@ QPushButton#DangerButton {{
 QPushButton#DangerButton:hover {{
     background: {DANGER_HOVER};
 }}
+/* segmented control (video HUD mode) */
+QPushButton#SegmentButton {{
+    padding: 2px 10px;
+    min-height: 18px;
+    border-radius: 0px;
+    background: #f6f8fa;
+    color: {TEXT_MUTED};
+}}
+QPushButton#SegmentButton:hover {{
+    background: #eef2f7;
+    color: {TEXT};
+}}
+QPushButton#SegmentButton:checked {{
+    background: {ACCENT};
+    border-color: {ACCENT};
+    color: white;
+}}
+QPushButton#SegmentButton[segment="first"] {{
+    border-top-left-radius: 6px;
+    border-bottom-left-radius: 6px;
+}}
+QPushButton#SegmentButton[segment="middle"] {{
+    border-left: none;
+}}
+QPushButton#SegmentButton[segment="last"] {{
+    border-left: none;
+    border-top-right-radius: 6px;
+    border-bottom-right-radius: 6px;
+}}
 
 /* ---- group boxes inside cards ---- */
 QGroupBox {{

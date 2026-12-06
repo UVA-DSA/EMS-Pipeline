@@ -55,6 +55,7 @@ from GUI.cpr_widgets import CprMetricTile, CprWaveformView
 from EMS_CPR.cpr_session import depth_feedback, rate_feedback
 from EMS_CPR.cpr_calibration import age_text as calibration_age_text
 from EMS_Vision.stream_manager import VisionStreamManager
+from EMS_Vision.video_hud import MODES as HUD_MODES, VideoHud
 from IO.audio_output import AudioStreamManager
 # from smartwatch_streaming import Thread_Watch, IMUThread
 #from Feedback import FeedbackClient
@@ -189,6 +190,12 @@ class MainWindow(QWidget):
         super(MainWindow, self).__init__()
 
         self.VideoMLProcess = None
+        # Live preview HUD; outlives the video pipeline so the mode sticks.
+        self.video_hud = VideoHud(os.environ.get("EMS_VIDEO_HUD", "full").strip().lower())
+        # Auto layout (right column share, video card fitted to its width)
+        # until the user drags a divider.
+        self._user_sized_main = False
+        self._user_sized_center = False
 
         # Fields
         self.screen_width = width
@@ -261,6 +268,13 @@ class MainWindow(QWidget):
         self.MainSplitter.setStretchFactor(2, 0)
         root.addWidget(self.MainSplitter, 1)
         self._apply_initial_splitter_sizes()
+        # splitterMoved is only emitted for user drags, not setSizes().
+        self.MainSplitter.splitterMoved.connect(self._on_main_splitter_moved)
+        self.CenterSplitter.splitterMoved.connect(self._on_center_splitter_moved)
+        self._auto_layout_timer = QtCore.QTimer(self)
+        self._auto_layout_timer.setSingleShot(True)
+        self._auto_layout_timer.setInterval(0)
+        self._auto_layout_timer.timeout.connect(self._auto_layout)
 
         # Populate the Message Box with welcome message
         system_info_path = etc_path("System_Info.txt")
@@ -310,9 +324,44 @@ class MainWindow(QWidget):
 
     def _apply_initial_splitter_sizes(self):
         total = max(self.width() - 28, 1000)
-        right = max(320, int(total * 0.24))
+        right = max(300, int(total * 0.21))
         center = max(400, total - self.SIDEBAR_WIDTH - right)
         self.MainSplitter.setSizes([self.SIDEBAR_WIDTH, center, right])
+
+    def _fit_video_height(self):
+        """Give the video card the height its width can fill (16:9), so the
+        picture has no side bars; the cards below get the rest."""
+        video_card = self.CenterSplitter.widget(0)
+        sizes = self.CenterSplitter.sizes()
+        avail = sum(sizes)
+        if avail <= 0 or self.video.width() <= 0:
+            return
+        chrome = video_card.height() - self.video.height()
+        wanted = int(self.video.width() * 9 / 16) + chrome
+        bottom_min = self.InfoSplitter.minimumSizeHint().height()
+        video_h = max(video_card.minimumSizeHint().height(), min(wanted, avail - bottom_min))
+        if abs(video_h - sizes[0]) > 2:
+            self.CenterSplitter.setSizes([video_h, avail - video_h])
+
+    def _auto_layout(self):
+        if not self._user_sized_main:
+            self._apply_initial_splitter_sizes()
+        if not self._user_sized_center:
+            self._fit_video_height()
+
+    def _schedule_auto_layout(self):
+        if hasattr(self, "_auto_layout_timer"):
+            self._auto_layout_timer.start()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._schedule_auto_layout()
+
+    def _on_main_splitter_moved(self, *_args):
+        self._user_sized_main = True
+
+    def _on_center_splitter_moved(self, *_args):
+        self._user_sized_center = True
 
     @staticmethod
     def _logo(path, height):
@@ -651,6 +700,10 @@ class MainWindow(QWidget):
         # ---- video ----
         video_card = Card("Video", "Live preview")
         self.VideoSubLabel = video_card.title_label
+        hud_label = QLabel("HUD")
+        hud_label.setObjectName("CardSubtitle")
+        video_card.add_header_widget(hud_label)
+        video_card.add_header_widget(self._build_hud_toggle())
         self.video = VideoView()
         self.video.resized.connect(self._on_video_view_resized)
         video_card.addWidget(self.video, 1)
@@ -727,6 +780,32 @@ class MainWindow(QWidget):
         self.RightSplitter.setMinimumWidth(300)
         return self.RightSplitter
 
+    def _build_hud_toggle(self):
+        """Full | Boxes | Off segmented control for the video HUD."""
+        box = QWidget()
+        row = QHBoxLayout(box)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(0)
+        self.HudModeGroup = QButtonGroup(box)
+        self.HudModeGroup.setExclusive(True)
+        tips = {
+            "full": "Boxes, action, protocol, recent actions and CPR quality, as on the smart glasses",
+            "boxes": "Detection boxes and the current action only",
+            "off": "Plain video",
+        }
+        for i, mode in enumerate(HUD_MODES):
+            button = QPushButton(mode.capitalize())
+            button.setObjectName("SegmentButton")
+            button.setCheckable(True)
+            button.setFocusPolicy(Qt.NoFocus)
+            button.setToolTip(tips[mode])
+            button.setProperty("segment", "first" if i == 0 else "last" if i == len(HUD_MODES) - 1 else "middle")
+            button.setChecked(mode == self.video_hud.mode)
+            button.clicked.connect(lambda _checked, m=mode: self.video_hud.set_mode(m))
+            self.HudModeGroup.addButton(button)
+            row.addWidget(button)
+        return box
+
     def _build_cpr_card(self):
         card = Card("CPR Manikin")
         self.CprSubLabel = QLabel("")
@@ -774,6 +853,7 @@ class MainWindow(QWidget):
         show = self.SmartWatchCheckBox.isChecked() or self.SmartWatchMLCheckBox.isChecked()
         if self.SmartwatchCard.isVisibleTo(self) != show:
             self.SmartwatchCard.setVisible(show)
+            self._schedule_auto_layout()
 
     @pyqtSlot()
     def _update_manikin_visibility(self):
@@ -784,6 +864,7 @@ class MainWindow(QWidget):
             self.CprCard.setVisible(show)
             if show:
                 QtCore.QTimer.singleShot(0, self._balance_info_splitter)
+            self._schedule_auto_layout()
         if show and self.ManikinProcess is None:
             self._reset_manikin_pill()
             self._reset_cpr_card()
@@ -827,7 +908,8 @@ class MainWindow(QWidget):
         reset_cpr_engine()
         sim_seb.setup_pipes()
 
-        self.VideoProcess = VisionStreamManager(data_path, videostream)
+        self.video_hud.clear()
+        self.VideoProcess = VisionStreamManager(data_path, videostream, hud=self.video_hud)
         # The live preview is driven by the display thread at the incoming frame
         # rate; VideoML only supplies the overlay (see _start_video_ml_client).
         self.VideoProcess.changePixmap.connect(self.setImage)
@@ -916,6 +998,7 @@ class MainWindow(QWidget):
                 except TypeError:
                     pass
             self.CprWave.set_live(False)
+            self.video_hud.clear_cpr()
             steps.append(("Stopping CPR manikin…", manikin.stop))
         smartglass, self.smartglass_process = self.smartglass_process, None
         if smartglass is not None:
@@ -1237,6 +1320,7 @@ class MainWindow(QWidget):
 
         print('Start pressed!')
         self.UpdateMsgBox(["Starting!"])
+        self.video_hud.clear()
         self.reset = 0
         self.stopped = 0
         self.StartButton.setEnabled(False)
@@ -1551,6 +1635,11 @@ class MainWindow(QWidget):
         metrics = message.get("metrics")
         if metrics:
             self._update_cpr_tiles(metrics)
+            if metrics.get("valid"):  # same gate as the glasses feed
+                depth = metrics.get("depth_mm")
+                self.video_hud.update_cpr(metrics.get("rate_cpm"),
+                                          depth / 10.0 if depth is not None else None,
+                                          metrics.get("streak"))
 
     def _update_cpr_tiles(self, metrics):
         valid = bool(metrics.get("valid"))
@@ -2160,6 +2249,11 @@ class MainWindow(QWidget):
         global chunkdata
 
         self.ProtocolBox.setText("")
+        if input:
+            try:  # the top prediction goes on the HUD, as on the glasses
+                self.video_hud.update_protocol(str(input[0].protocol), float(input[0].protocol_confidence))
+            except (AttributeError, TypeError, ValueError):
+                pass
         for received in input:
             try:
                 protocol = received.protocol

@@ -34,7 +34,7 @@ class CprWaveformView(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setMinimumSize(220, 110)
+        self.setMinimumSize(220, 88)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self._samples = deque()   # (t, depth_mm or None)
         self._peaks = deque()     # (t, depth_mm)
