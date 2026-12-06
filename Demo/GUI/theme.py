@@ -92,6 +92,14 @@ QLabel#StatusPill[state="bad"] {{
     border-color: #efc4c4;
     background: #fdf1f1;
 }}
+QLabel#StatusPill[state="warn"] {{
+    color: #a5650b;
+    border-color: #ecd3a5;
+    background: #fdf6e8;
+}}
+QLabel#StatusPill[hasIcon="true"] {{
+    padding-left: 27px;
+}}
 QLabel#StatusPill[state="active"] {{
     color: {ACCENT};
     border-color: #bcd0f2;
@@ -109,11 +117,59 @@ QLabel#CardTitle {{
     font-weight: 600;
     color: {TEXT};
 }}
-QLabel#CardSubtitle, QLabel#FieldHint {{
+QLabel#CardSubtitle, QLabel#FieldHint, QLabel#CprCalibration {{
     color: {TEXT_MUTED};
 }}
 QLabel#FieldValue {{
     color: {TEXT};
+}}
+
+/* ---- CPR manikin card ---- */
+QFrame#CprTile {{
+    background: #f7f9fb;
+    border: 1px solid {BORDER};
+    border-radius: 8px;
+}}
+QFrame#CprTile[state="good"] {{
+    background: #eef8f2;
+    border-color: #b9dfc8;
+}}
+QFrame#CprTile[state="warn"] {{
+    background: #fdf6e8;
+    border-color: #ecd3a5;
+}}
+QLabel#CprTileTitle {{
+    color: {TEXT_MUTED};
+    font-size: 8pt;
+    font-weight: 600;
+}}
+QLabel#CprTileValue {{
+    font-size: 19pt;
+    font-weight: 700;
+    color: {TEXT_MUTED};
+}}
+QLabel#CprTileValue[state="good"] {{
+    color: {SUCCESS};
+}}
+QLabel#CprTileValue[state="warn"] {{
+    color: #a5650b;
+}}
+QLabel#CprTileUnit {{
+    color: {TEXT_MUTED};
+    padding-bottom: 3px;
+}}
+QLabel#CprTileHint {{
+    color: {TEXT_MUTED};
+    font-weight: 600;
+}}
+QLabel#CprTileHint[state="good"] {{
+    color: {SUCCESS};
+}}
+QLabel#CprTileHint[state="warn"] {{
+    color: #a5650b;
+}}
+QLabel#CprCalibration[state="warn"] {{
+    color: #a5650b;
 }}
 
 /* ---- text panes ---- */

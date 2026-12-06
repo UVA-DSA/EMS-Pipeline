@@ -7,8 +7,8 @@ Performance notes:
 - StatusPill re-polishes only when its state actually changes.
 """
 
-from PyQt5.QtCore import QRect, QSize, Qt, pyqtSignal
-from PyQt5.QtGui import QColor, QImage, QPainter, QPixmap
+from PyQt5.QtCore import QPointF, QRect, QRectF, QSize, Qt, pyqtSignal
+from PyQt5.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPixmap
 from PyQt5.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -62,14 +62,70 @@ class Card(QFrame):
         self.body.addLayout(layout, stretch)
 
 
-class StatusPill(QLabel):
-    """Rounded status label. States: neutral, good, bad, active."""
+def draw_icon(painter, kind, rect, color):
+    """
+    Small line icons drawn in `color` (so they follow the pill's state colour):
+    globe, bluetooth, usb, wave. `rect` is a square QRectF.
+    """
+    s = rect.width() / 12.0
 
-    def __init__(self, text="", state="neutral", parent=None):
+    def pt(x, y):
+        return QPointF(rect.left() + x * s, rect.top() + y * s)
+
+    pen = QPen(color, max(1.0, 1.3 * s))
+    pen.setCapStyle(Qt.RoundCap)
+    pen.setJoinStyle(Qt.RoundJoin)
+    painter.save()
+    painter.setRenderHint(QPainter.Antialiasing, True)
+    painter.setPen(pen)
+    painter.setBrush(Qt.NoBrush)
+    path = QPainterPath()
+    if kind == "globe":
+        path.addEllipse(QRectF(pt(0.8, 0.8), pt(11.2, 11.2)))
+        path.addEllipse(QRectF(pt(3.6, 0.8), pt(8.4, 11.2)))
+        path.moveTo(pt(0.8, 6.0))
+        path.lineTo(pt(11.2, 6.0))
+    elif kind == "bluetooth":
+        path.moveTo(pt(2.8, 3.6))
+        for x, y in ((8.8, 8.6), (6.0, 11.2), (6.0, 0.8), (8.8, 3.4), (2.8, 8.4)):
+            path.lineTo(pt(x, y))
+    elif kind == "usb":
+        path.moveTo(pt(6.0, 11.0))
+        path.lineTo(pt(6.0, 1.2))
+        path.moveTo(pt(4.4, 2.8))
+        path.lineTo(pt(6.0, 1.0))
+        path.lineTo(pt(7.6, 2.8))
+        path.moveTo(pt(6.0, 8.0))
+        path.lineTo(pt(2.8, 6.0))
+        path.lineTo(pt(2.8, 4.4))
+        path.moveTo(pt(6.0, 6.6))
+        path.lineTo(pt(9.2, 4.8))
+        path.lineTo(pt(9.2, 3.6))
+        path.addEllipse(QRectF(pt(4.9, 9.4), pt(7.1, 11.6)))
+    elif kind == "wave":
+        path.moveTo(pt(0.6, 6.5))
+        for x, y in ((3.0, 6.5), (4.6, 2.0), (7.2, 10.6), (8.8, 6.5), (11.4, 6.5)):
+            path.lineTo(pt(x, y))
+    painter.drawPath(path)
+    painter.restore()
+
+
+class StatusPill(QLabel):
+    """
+    Rounded status label. States: neutral, good, warn, bad, active.
+    Optional leading icon (see draw_icon), tinted with the text colour.
+    """
+
+    ICON_SIZE = 12
+    ICON_LEFT = 10  # = QSS border + left padding of a pill without an icon
+
+    def __init__(self, text="", state="neutral", parent=None, icon=None):
         super().__init__(text, parent)
         self.setObjectName("StatusPill")
         self.setAlignment(Qt.AlignCenter)
         self._state = None
+        self._icon = None
+        self.set_icon(icon)
         self.set_state(text, state)
 
     def set_state(self, text, state):
@@ -80,9 +136,31 @@ class StatusPill(QLabel):
             self.setProperty("state", state)
             self.style().unpolish(self)
             self.style().polish(self)
+            self.update()
 
     def state(self):
         return self._state
+
+    def set_icon(self, icon):
+        if icon == self._icon:
+            return
+        had_icon = self._icon is not None
+        self._icon = icon
+        if had_icon != (icon is not None):
+            self.setProperty("hasIcon", icon is not None)
+            self.style().unpolish(self)
+            self.style().polish(self)
+        self.update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self._icon is None:
+            return
+        painter = QPainter(self)
+        size = self.ICON_SIZE
+        rect = QRectF(self.ICON_LEFT, (self.height() - size) / 2.0, size, size)
+        draw_icon(painter, self._icon, rect, self.palette().color(self.foregroundRole()))
+        painter.end()
 
 
 class CurrentPageStack(QStackedWidget):

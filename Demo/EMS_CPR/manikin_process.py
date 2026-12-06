@@ -164,7 +164,7 @@ class ManikinRunner:
     def _load_calibration(self):
         if self.source == "sim":
             record = dict(SIM_CALIBRATION)
-            note = "Simulator: built-in calibration"
+            note = ""
         else:
             record = load_latest(self.source)
             if record is None:

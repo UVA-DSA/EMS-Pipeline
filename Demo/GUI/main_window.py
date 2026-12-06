@@ -49,6 +49,10 @@ from EMS_Agent.protocol_manager import ProtocolManager
 from EMS_Speech.EMS_GSpeech.stream_manager import GoogleSpeechStreamManager
 from EMS_Speech.EMS_Whisper.stream_manager import SpeechProcessManager
 from GUI.imu_stream import IMUStreamManager
+from GUI.manikin_stream import ManikinStreamManager, SOURCE_LABELS as MANIKIN_SOURCE_LABELS
+from GUI.cpr_widgets import CprMetricTile, CprWaveformView
+from EMS_CPR.cpr_session import depth_feedback, rate_feedback
+from EMS_CPR.cpr_calibration import age_text as calibration_age_text
 from EMS_Vision.stream_manager import VisionStreamManager
 from IO.audio_output import AudioStreamManager
 # from smartwatch_streaming import Thread_Watch, IMUThread
@@ -99,6 +103,7 @@ datacollection = False
 videostream = False
 audiostream = False
 smartwatchStream = False
+manikinStream = False
 conceptExtractionStream = False
 protocolStream = False
 interventionStream = False
@@ -205,6 +210,8 @@ class MainWindow(QWidget):
         self.VideoProcess = None
         self.AudioProcess = None
         self.IMUProcess = None
+        self.ManikinProcess = None
+        self._manikin_state = None
         self.SpeechProcess = None
         self.ProtocolProcess = None
         self.srt_client = None
@@ -268,6 +275,7 @@ class MainWindow(QWidget):
         # Show the config page for the default source and sync audio playback
         self.UpdateDataSourceConfig(self._current_source())
         self._update_smartwatch_visibility()
+        self._update_manikin_visibility()
 
         # Thread for internet check
         self.internet_check_thread = InternetCheckThread()
@@ -323,9 +331,14 @@ class MainWindow(QWidget):
         self.RunStatusLabel = StatusPill("Idle", "neutral")
         self.RunStatusLabel.setToolTip("Pipeline state")
         header.addWidget(self.RunStatusLabel)
-        self.InternetAvailLabel = StatusPill("Checking internet…", "neutral")
+        self.InternetAvailLabel = StatusPill("Checking internet…", "neutral", icon="globe")
         self.InternetAvailLabel.setToolTip("Internet connectivity (needed for Google Speech)")
         header.addWidget(self.InternetAvailLabel)
+        # Shown only while the Manikin modality is ticked.
+        self.ManikinPill = StatusPill("Manikin idle", "neutral", icon="bluetooth")
+        self.ManikinPill.setToolTip("CPR manikin connection")
+        self.ManikinPill.hide()
+        header.addWidget(self.ManikinPill)
         self.IpAddressLabel = StatusPill("IP " + str(self.ip_address), "neutral")
         self.IpAddressLabel.setToolTip("Local IP address of this machine")
         self.IpAddressLabel.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -431,10 +444,33 @@ class MainWindow(QWidget):
         self.VideoCheckBox, self.VideoMLCheckBox = modality_row(1, "Video", True, False)
         self.AudioCheckBox, self.AudioMLCheckBox = modality_row(2, "Audio", True, True)
         self.SmartWatchCheckBox, self.SmartWatchMLCheckBox = modality_row(3, "Smartwatch", True, False)
+        # CPR manikin: one box (connect on Start); there is no ML for it.
+        grid.addWidget(QLabel("Manikin"), 4, 0)
+        self.ManikinCheckBox = QCheckBox()
+        self.ManikinCheckBox.setChecked(False)
+        self.ManikinCheckBox.setToolTip("CPR manikin: connect when Start is pressed")
+        grid.addWidget(self.ManikinCheckBox, 4, 1, Qt.AlignCenter)
         grid.setColumnStretch(0, 1)
         self.SmartWatchCheckBox.toggled.connect(self._update_smartwatch_visibility)
         self.SmartWatchMLCheckBox.toggled.connect(self._update_smartwatch_visibility)
         modality_card.addWidget(self.ModalityGroupBox)
+
+        self.ManikinSourceRow = QWidget()
+        manikin_form = self._form()
+        self.ManikinSourceRow.setLayout(manikin_form)
+        self.ManikinSourceBox = QComboBox()
+        for key in ("ble", "serial", "sim"):
+            self.ManikinSourceBox.addItem(MANIKIN_SOURCE_LABELS[key], key)
+        default_source = os.environ.get("EMS_MANIKIN_SOURCE", "ble")
+        index = self.ManikinSourceBox.findData(default_source)
+        self.ManikinSourceBox.setCurrentIndex(max(0, index))
+        self.ManikinSourceBox.setToolTip(
+            "How the manikin is connected. Bluetooth: wireless manikin. "
+            "Arduino: wired sensor on USB. Simulator: fake data for testing.")
+        manikin_form.addRow("Manikin link", self.ManikinSourceBox)
+        modality_card.addWidget(self.ManikinSourceRow)
+        self.ManikinCheckBox.toggled.connect(self._update_manikin_visibility)
+        self.ManikinSourceBox.currentIndexChanged.connect(lambda _i: self._reset_manikin_pill())
         side.addWidget(modality_card)
 
         # ---- start / stop ----
@@ -611,12 +647,8 @@ class MainWindow(QWidget):
         self.video.resized.connect(self._on_video_view_resized)
         video_card.addWidget(self.video, 1)
 
-        # ---- transcript ----
-        speech_card = Card("Transcript")
-        self.SpeechLabel = speech_card.title_label
-        self.SpeechSubLabel = speech_card.subtitle_label
-        self.SpeechBox = self._text_pane(self.TEXT_PANE_MAX_LINES)
-        speech_card.addWidget(self.SpeechBox, 1)
+        # ---- CPR manikin (collapses when the Manikin box is unticked) ----
+        self.CprCard = self._build_cpr_card()
 
         # ---- vision ----
         vision_card = Card("Vision Information")
@@ -633,7 +665,7 @@ class MainWindow(QWidget):
         self.InfoSplitter = QSplitter(Qt.Horizontal)
         self.InfoSplitter.setChildrenCollapsible(False)
         self.InfoSplitter.setHandleWidth(10)
-        self.InfoSplitter.addWidget(speech_card)
+        self.InfoSplitter.addWidget(self.CprCard)
         self.InfoSplitter.addWidget(vision_card)
         self.InfoSplitter.addWidget(self.SmartwatchCard)
         self.InfoSplitter.setStretchFactor(0, 3)
@@ -658,11 +690,18 @@ class MainWindow(QWidget):
         self.ProtocolBox = self._text_pane()
         protocol_card.addWidget(self.ProtocolBox, 1)
 
-        intervention_card = Card("Suggested Interventions")
-        self.InterventionLabel = intervention_card.title_label
-        self.InterventionSubLabel = intervention_card.subtitle_label
+        # ---- transcript (where Suggested Interventions used to be) ----
+        speech_card = Card("Transcript")
+        self.SpeechLabel = speech_card.title_label
+        self.SpeechSubLabel = speech_card.subtitle_label
+        self.SpeechBox = self._text_pane(self.TEXT_PANE_MAX_LINES)
+        speech_card.addWidget(self.SpeechBox, 1)
+
+        # Interventions are no longer shown; the pane is kept (hidden) because
+        # the protocol/save/reset code still writes to and reads from it.
         self.InterventionBox = self._text_pane()
-        intervention_card.addWidget(self.InterventionBox, 1)
+        self.InterventionBox.setParent(self)
+        self.InterventionBox.hide()
 
         log_card = Card("System Messages Log")
         self.MsgBoxLabel = log_card.title_label
@@ -674,11 +713,38 @@ class MainWindow(QWidget):
         self.RightSplitter.setChildrenCollapsible(False)
         self.RightSplitter.setHandleWidth(10)
         self.RightSplitter.addWidget(protocol_card)
-        self.RightSplitter.addWidget(intervention_card)
+        self.RightSplitter.addWidget(speech_card)
         self.RightSplitter.addWidget(log_card)
         self.RightSplitter.setSizes([300, 260, 400])
         self.RightSplitter.setMinimumWidth(300)
         return self.RightSplitter
+
+    def _build_cpr_card(self):
+        card = Card("CPR Manikin")
+        self.CprSubLabel = QLabel("")
+        self.CprSubLabel.setObjectName("CardSubtitle")
+        card.add_header_widget(self.CprSubLabel)
+
+        self.CprWave = CprWaveformView()
+        self.CprWave.setToolTip("Compression depth (deeper is lower); green band: 5-6 cm target")
+        card.addWidget(self.CprWave, 1)
+
+        tiles = QHBoxLayout()
+        tiles.setSpacing(8)
+        self.CprRateTile = CprMetricTile("Rate", "/min")
+        self.CprRateTile.setToolTip("Target 100-120 compressions per minute")
+        self.CprDepthTile = CprMetricTile("Depth", "cm")
+        self.CprDepthTile.setToolTip("Target 5-6 cm")
+        self.CprCountTile = CprMetricTile("Compressions", "")
+        for tile in (self.CprRateTile, self.CprDepthTile, self.CprCountTile):
+            tiles.addWidget(tile, 1)
+        card.addLayout(tiles)
+
+        self.CprCalibrationLabel = QLabel("")
+        self.CprCalibrationLabel.setObjectName("CprCalibration")
+        self.CprCalibrationLabel.setWordWrap(True)
+        card.addWidget(self.CprCalibrationLabel)
+        return card
 
     # ---- layout state helpers ----
     def _current_source(self):
@@ -700,6 +766,31 @@ class MainWindow(QWidget):
         show = self.SmartWatchCheckBox.isChecked() or self.SmartWatchMLCheckBox.isChecked()
         if self.SmartwatchCard.isVisibleTo(self) != show:
             self.SmartwatchCard.setVisible(show)
+
+    @pyqtSlot()
+    def _update_manikin_visibility(self):
+        show = self.ManikinCheckBox.isChecked()
+        self.ManikinSourceRow.setVisible(show)
+        self.ManikinPill.setVisible(show)
+        if self.CprCard.isVisibleTo(self) != show:
+            self.CprCard.setVisible(show)
+            if show:
+                QtCore.QTimer.singleShot(0, self._balance_info_splitter)
+        if show and self.ManikinProcess is None:
+            self._reset_manikin_pill()
+            self._reset_cpr_card()
+
+    def _balance_info_splitter(self):
+        """Give the CPR card about half of the row; the text cards share the rest."""
+        sizes = self.InfoSplitter.sizes()
+        total = sum(sizes)
+        visible = [self.InfoSplitter.widget(i).isVisibleTo(self) for i in range(len(sizes))]
+        if total <= 0 or not visible[0]:
+            return
+        others = sum(visible[1:])
+        cpr = int(total * (0.5 if others else 1.0))
+        rest = (total - cpr) // others if others else 0
+        self.InfoSplitter.setSizes([cpr] + [rest if v else 0 for v in visible[1:]])
 
     @pyqtSlot(int, int)
     def _on_video_view_resized(self, width, height):
@@ -808,6 +899,16 @@ class MainWindow(QWidget):
         srt_client, self.srt_client = self.srt_client, None
         if srt_client is not None:
             steps.append(("Stopping data source…", srt_client.stop))
+        manikin, self.ManikinProcess = self.ManikinProcess, None
+        if manikin is not None:
+            # Late queued messages must not reach the (reset) CPR card.
+            for sig in (manikin.statusChanged, manikin.calibrationLoaded, manikin.dataReceived):
+                try:
+                    sig.disconnect()
+                except TypeError:
+                    pass
+            self.CprWave.set_live(False)
+            steps.append(("Stopping CPR manikin…", manikin.stop))
         smartglass, self.smartglass_process = self.smartglass_process, None
         if smartglass is not None:
             steps.append(("Stopping smart glasses server…", lambda: _terminate_popen(smartglass)))
@@ -1224,12 +1325,194 @@ class MainWindow(QWidget):
                 self.srt_client = None
                 return
 
+        if self.ManikinCheckBox.isChecked():
+            self._start_manikin()
+
         self._set_running(True)
         print(f"Modalities: {modalities}")
         print(f"Source: {source}")
         print(f"Config: {config}")
 
 
+
+    # ---- CPR manikin ---------------------------------------------------------
+    MANIKIN_ICONS = {"ble": "bluetooth", "serial": "usb", "sim": "wave"}
+
+    # state -> (pill text, pill state, waveform message or None for detail)
+    MANIKIN_STATES = {
+        "starting": ("Manikin starting…", "active", "Starting…"),
+        "searching": ("Searching for manikin…", "active", None),
+        "connecting": ("Manikin connecting…", "active", "Connecting…"),
+        "waiting": ("Manikin connecting…", "active", "Connected, waiting for data…"),
+        "streaming": ("Manikin connected", "good", ""),
+        "stalled": ("Manikin: no data", "warn", "No data from the manikin…"),
+        "reconnecting": ("Manikin reconnecting…", "warn", None),
+        "adapter_off": ("Bluetooth off", "bad", None),
+        "error": ("Manikin error", "bad", None),
+        "stopped": ("Manikin stopped", "neutral", "Stopped"),
+    }
+
+    def _manikin_source(self):
+        return self.ManikinSourceBox.currentData() or "ble"
+
+    def _start_manikin(self):
+        source = self._manikin_source()
+        label = MANIKIN_SOURCE_LABELS.get(source, source)
+        try:
+            manager = ManikinStreamManager(
+                source,
+                data_path=data_path,
+                save_enabled=manikinStream,
+                serial_port=os.environ.get("EMS_MANIKIN_PORT") or None,
+                ble_address=os.environ.get("EMS_MANIKIN_ADDRESS") or None,
+                sim_faults=os.environ.get("EMS_MANIKIN_SIM_FAULTS") or None,
+            )
+            manager.statusChanged.connect(self._on_manikin_status)
+            manager.calibrationLoaded.connect(self._on_manikin_calibration)
+            manager.dataReceived.connect(self._on_manikin_data)
+            manager.start()
+        except Exception as exc:
+            traceback.print_exc()
+            self.UpdateMsgBox([f"Manikin: could not start ({exc})"])
+            self.ManikinPill.set_state("Manikin failed to start", "bad")
+            return
+        self.ManikinProcess = manager
+        self._manikin_state = None
+        self.ManikinCheckBox.setEnabled(False)
+        self.ManikinSourceBox.setEnabled(False)
+        self._reset_cpr_card()
+        self.CprWave.set_message("Starting…")
+        self.CprWave.set_live(True)
+        self.ManikinPill.set_icon(self.MANIKIN_ICONS.get(source))
+        self.ManikinPill.set_state("Manikin starting…", "active")
+        self.UpdateMsgBox([f"Manikin: connecting via {label}"])
+
+    def _reset_manikin_pill(self):
+        source = self._manikin_source()
+        self.ManikinPill.set_icon(self.MANIKIN_ICONS.get(source))
+        self.ManikinPill.set_state("Manikin idle", "neutral")
+        self.ManikinPill.setToolTip(
+            f"CPR manikin ({MANIKIN_SOURCE_LABELS.get(source, source)}): connects when you press Start")
+
+    def _reset_cpr_card(self):
+        source = self._manikin_source()
+        self.CprSubLabel.setText(MANIKIN_SOURCE_LABELS.get(source, source))
+        self.CprWave.set_live(False)
+        self.CprWave.clear()
+        self.CprWave.set_message("Press Start to connect")
+        for tile in (self.CprRateTile, self.CprDepthTile, self.CprCountTile):
+            tile.set_value("–", "", "idle")
+        if source == "sim":
+            self._show_manikin_calibration({"source": "sim"}, "")
+        else:
+            from EMS_CPR.cpr_calibration import load_latest
+            record = load_latest(source)
+            note = "" if record else ("Not calibrated yet: calibrate in the manikin app "
+                                      "(cpr_data_visualizer.py) with the chest at rest.")
+            self._show_manikin_calibration(record or {}, note)
+
+    def _show_manikin_calibration(self, record, note):
+        source = self._manikin_source()
+        warn = bool(note)
+        tooltip = ""
+        if note:
+            text = note
+        elif record.get("source") == "sim":
+            text = "Simulator: built-in calibration"
+        else:
+            text = (f"Calibrated {calibration_age_text(record)} · "
+                    f"baseline {float(record['baseline_mm']):.0f} mm")
+            if record.get("source") != source:
+                text += f" (from {MANIKIN_SOURCE_LABELS.get(record.get('source'), record.get('source'))})"
+                warn = True
+            tooltip = (f"{record.get('time', '')}\n"
+                       f"device: {record.get('device') or '-'}\n"
+                       f"baseline {record.get('baseline_mm')} mm, noise {record.get('noise_mm')} mm, "
+                       f"trigger {record.get('trigger_mm')} mm\n"
+                       f"saved by {record.get('app') or '-'}")
+        self.CprCalibrationLabel.setText(text)
+        self.CprCalibrationLabel.setToolTip(tooltip)
+        state = "warn" if warn else ""
+        if self.CprCalibrationLabel.property("state") != state:
+            self.CprCalibrationLabel.setProperty("state", state)
+            self.CprCalibrationLabel.style().unpolish(self.CprCalibrationLabel)
+            self.CprCalibrationLabel.style().polish(self.CprCalibrationLabel)
+
+    @pyqtSlot(dict)
+    def _on_manikin_calibration(self, record):
+        if self.ManikinProcess is None:
+            return
+        self._show_manikin_calibration(record, record.get("note", ""))
+
+    @pyqtSlot(dict)
+    def _on_manikin_status(self, status):
+        if self.ManikinProcess is None:
+            return
+        state = status.get("state") or "starting"
+        detail = status.get("detail") or ""
+        text, pill_state, message = self.MANIKIN_STATES.get(state, (f"Manikin: {state}", "warn", None))
+        if message is None:
+            message = detail[:1].upper() + detail[1:] if detail else text
+        self.ManikinPill.set_state(text, pill_state)
+        self.CprWave.set_message(message)
+
+        lines = [f"{text}" + (f": {detail}" if detail and state != "streaming" else "")]
+        if status.get("device"):
+            lines.append(f"Device: {status['device']}")
+        if state == "streaming":
+            link = f"{status.get('rx_hz', 0):.0f} samples/s"
+            if status.get("loss_pct") is not None:
+                link += f", {status['loss_pct']:.1f}% lost"
+            if status.get("rssi_dbm") is not None:
+                link += f", RSSI {status['rssi_dbm']} dBm"
+            lines.append(link)
+        if status.get("connections", 0) > 1:
+            lines.append(f"Reconnected {status['connections'] - 1}x this session")
+        if status.get("recording"):
+            lines.append(f"Recording to {status['recording']}")
+        self.ManikinPill.setToolTip("\n".join(lines))
+
+        if state != self._manikin_state:
+            previous, self._manikin_state = self._manikin_state, state
+            if state == "streaming":
+                self.UpdateMsgBox([f"Manikin connected ({status.get('device') or status.get('source')})"])
+            elif state in ("reconnecting", "adapter_off", "error") or (
+                    state == "stalled" and previous == "streaming"):
+                self.UpdateMsgBox([f"Manikin: {detail or text}"])
+
+    @pyqtSlot(dict)
+    def _on_manikin_data(self, message):
+        if self.ManikinProcess is None:
+            return
+        samples = message.get("samples")
+        if samples:
+            self.CprWave.add_samples(samples)
+        peaks = message.get("peaks")
+        if peaks:
+            self.CprWave.add_peaks(peaks)
+        metrics = message.get("metrics")
+        if metrics:
+            self._update_cpr_tiles(metrics)
+
+    def _update_cpr_tiles(self, metrics):
+        valid = bool(metrics.get("valid"))
+        rate = metrics.get("rate_cpm")
+        if rate:
+            hint = rate_feedback(rate) or ""
+            state = ("good" if hint == "Doing great" else "warn") if valid else "idle"
+            self.CprRateTile.set_value(f"{rate:.0f}", hint if valid else "", state)
+        else:
+            self.CprRateTile.set_value("–", "", "idle")
+        depth = metrics.get("depth_mm")
+        if depth is not None:
+            hint = depth_feedback(depth) or ""
+            state = ("good" if hint == "Doing great" else "warn") if valid else "idle"
+            self.CprDepthTile.set_value(f"{depth / 10.0:.1f}", hint if valid else "", state)
+        else:
+            self.CprDepthTile.set_value("–", "", "idle")
+        streak = metrics.get("streak") or 0
+        self.CprCountTile.set_value(str(metrics.get("total") or 0),
+                                    f"{streak} in this set" if streak else "", "idle")
 
     # ================================================================== GUI Functions ==================================================================
     @pyqtSlot(QImage)
@@ -1657,6 +1940,10 @@ class MainWindow(QWidget):
         self.ProtocolBox.clear()
         self.InterventionBox.clear()
         self.showing_qr_code = False
+        self.ManikinCheckBox.setEnabled(True)
+        self.ManikinSourceBox.setEnabled(True)
+        self._reset_manikin_pill()
+        self._reset_cpr_card()
 
         # Update state flags
         self.stopped = 1
@@ -1929,7 +2216,7 @@ def _configure_google_credentials():
 
 def configure_runtime(argv=None):
     global datacollection, videostream, audiostream
-    global smartwatchStream, conceptExtractionStream
+    global smartwatchStream, conceptExtractionStream, manikinStream
     global protocolStream, interventionStream, transcriptStream
 
     args = list(argv or sys.argv)
@@ -1952,6 +2239,7 @@ def configure_runtime(argv=None):
         videostream = enabled
         audiostream = enabled
         smartwatchStream = enabled
+        manikinStream = enabled
         conceptExtractionStream = enabled
         protocolStream = enabled
         interventionStream = enabled
@@ -1961,6 +2249,7 @@ def configure_runtime(argv=None):
             videostream = False
             audiostream = False
             smartwatchStream = False
+            manikinStream = False
             conceptExtractionStream = False
             protocolStream = False
             interventionStream = False
@@ -1973,6 +2262,8 @@ def configure_runtime(argv=None):
                     videostream = True
                 if arg == "smartwatch":
                     smartwatchStream = True
+                if arg == "manikin":
+                    manikinStream = True
                 if arg == "conceptextract":
                     conceptExtractionStream = True
                 if arg == "protocol":
@@ -1985,6 +2276,7 @@ def configure_runtime(argv=None):
                     videostream = True
                     audiostream = True
                     smartwatchStream = True
+                    manikinStream = True
                     conceptExtractionStream = True
                     protocolStream = True
                     interventionStream = True
@@ -1997,6 +2289,7 @@ def configure_runtime(argv=None):
         audiostream,
         videostream,
         smartwatchStream,
+        manikinStream,
         conceptExtractionStream,
         protocolStream,
         interventionStream,
