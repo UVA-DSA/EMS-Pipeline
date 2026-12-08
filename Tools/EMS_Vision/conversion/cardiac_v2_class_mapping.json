@@ -1,0 +1,61 @@
+{
+  "job_id": "24125862",
+  "task": "cardiac_v2_end_anchored_window",
+  "num_classes": 12,
+  "window_frames": 90,
+  "label_frames": 30,
+  "frame_step": 3,
+  "reduce": "pick",
+  "tokens_per_window": 30,
+  "kernel_size": 15,
+  "positional_encoding": "legacy",
+  "taxonomy": "cardiac12_noecg",
+  "features": "clip_ego",
+  "input_dim": 512,
+  "class_to_new_id": {
+    "no_action": 0,
+    "chest_compressions": 1,
+    "ventilate_patient": 2,
+    "place_bvm": 3,
+    "attach_defib_pads": 4,
+    "turn_on_aed": 5,
+    "clear_patient": 6,
+    "administer_shock_aed": 7,
+    "check_pulse": 8,
+    "check_responsiveness": 9,
+    "check_breathing": 10,
+    "approach_patient": 11
+  },
+  "new_id_to_class": {
+    "0": "no_action",
+    "1": "chest_compressions",
+    "2": "ventilate_patient",
+    "3": "place_bvm",
+    "4": "attach_defib_pads",
+    "5": "turn_on_aed",
+    "6": "clear_patient",
+    "7": "administer_shock_aed",
+    "8": "check_pulse",
+    "9": "check_responsiveness",
+    "10": "check_breathing",
+    "11": "approach_patient"
+  },
+  "logit_adjustment": {
+    "tau": 0.0,
+    "log_prior": [
+      -1.243587613105774,
+      -1.5120285749435425,
+      -2.551532506942749,
+      -2.9142749309539795,
+      -2.665447235107422,
+      -3.2497575283050537,
+      -2.5794425010681152,
+      -3.255580425262451,
+      -3.305119514465332,
+      -3.404585599899292,
+      -3.4429831504821777,
+      -3.3704769611358643
+    ],
+    "note": "already folded into out.bias of val_best_model_logitadj.pt"
+  }
+}

@@ -10,6 +10,7 @@ import torch
 import torch.nn as nn
 
 from container_inference.activity_state import ActivityStreamStore
+from container_inference.clip_preprocess import clip_preprocess_bgr
 from container_inference.trt_runtime import ensure_torch_tensorrt_runtime, load_trt_engine, run_model_once
 from container_inference.types import ActivityInferenceResult, ActivityPrediction
 
@@ -240,6 +241,46 @@ class ResNet50TensorRTFeatureExtractor(FrameFeatureExtractor):
         return (image - self._mean) / self._std
 
 
+class CLIPTensorRTFeatureExtractor(FrameFeatureExtractor):
+    """CLIP ViT-B/32 image encoder TensorRT engine (cardiac_v2 activity model features, 512-d)."""
+
+    def __init__(self, engine_path: Path, device: torch.device) -> None:
+        self._device = device
+        self._engine_path = Path(engine_path)
+        if not self._engine_path.exists():
+            raise FileNotFoundError(f"CLIP feature extractor engine not found: {self._engine_path}")
+        self._module = load_trt_engine(engine_path=self._engine_path, device=self._device)
+        self._output_dim = int(self._run(torch.zeros((1, 3, 224, 224), device=device)).shape[1])
+
+    @property
+    def output_dim(self) -> int:
+        return self._output_dim
+
+    @property
+    def name(self) -> str:
+        return "clip_vitb32_tensorrt"
+
+    def _run(self, x: torch.Tensor) -> torch.Tensor:
+        with torch.inference_mode():
+            out = run_model_once(self._module, x)
+        if isinstance(out, (tuple, list)):
+            out = out[0]
+        if out.ndim != 2 or out.shape[0] != 1:
+            raise RuntimeError(f"Expected CLIP engine output shape [1, F], got {tuple(out.shape)}")
+        return out.float()
+
+    def extract(self, image_bgr: np.ndarray) -> torch.Tensor:
+        x = torch.from_numpy(clip_preprocess_bgr(image_bgr)).unsqueeze(0).to(self._device)
+        return self._run(x)[0].detach().cpu()
+
+    def warmup(self, num_iters: int) -> None:
+        dummy = torch.zeros((1, 3, 224, 224), dtype=torch.float32, device=self._device)
+        for _ in range(max(0, num_iters)):
+            self._run(dummy)
+        if self._device.type == "cuda":
+            torch.cuda.synchronize(self._device)
+
+
 class MTRSAPTensorRTBackend:
     def __init__(
         self,
@@ -253,15 +294,34 @@ class MTRSAPTensorRTBackend:
         feature_engine_path: Optional[Path] = None,
         feature_extractor_weights: str = "imagenet1k_v1",
         device: str = "cuda",
+        feature_type: str = "resnet50",
+        feature_hz: float = 0.0,
+        model_output: str = "logits",
+        min_features: Optional[int] = None,
+        max_gap_seconds: float = 2.0,
     ) -> None:
+        """feature_type : "resnet50" (v1) or "clip" (cardiac_v2; needs feature_engine_path).
+        feature_hz      : 0 = one feature per received frame (v1 behaviour). > 0 = sample features on a
+                          fixed clock of this rate using each frame's timestamp (cardiac_v2: 10). Frames
+                          between ticks are skipped; missed ticks (slow input) repeat the latest feature,
+                          so a window always spans window_size / feature_hz seconds.
+        model_output    : "logits" (apply softmax) or "probs" (engine already outputs probabilities).
+        min_features    : timed mode only; start predicting once this many features exist (left-padded).
+        max_gap_seconds : timed mode only; a longer gap between frames resets the stream buffer."""
         if window_size <= 0:
             raise ValueError("window_size must be > 0")
         if stride <= 0:
             raise ValueError("stride must be > 0")
         if resize_short_side <= 0 or center_crop_size <= 0:
             raise ValueError("resize_short_side and center_crop_size must be > 0")
-        if center_crop_size > resize_short_side:
+        if feature_type == "resnet50" and center_crop_size > resize_short_side:
             raise ValueError("center_crop_size cannot exceed resize_short_side")
+        if feature_type not in ("resnet50", "clip"):
+            raise ValueError(f"Unsupported feature_type: {feature_type}")
+        if model_output not in ("logits", "probs"):
+            raise ValueError(f"Unsupported model_output: {model_output}")
+        if feature_type == "clip" and feature_engine_path is None:
+            raise ValueError("feature_type='clip' requires feature_engine_path (CLIP TensorRT engine).")
 
         ensure_torch_tensorrt_runtime()
 
@@ -277,8 +337,15 @@ class MTRSAPTensorRTBackend:
         self._stride = stride
         self._model_seq_len = model_seq_len
         self._module = load_trt_engine(engine_path=self._engine_path, device=self._device)
+        self._feature_type = feature_type
+        self._feature_hz = float(feature_hz or 0.0)
+        self._model_output = model_output
+        self._min_features = max(1, min(min_features or window_size, window_size))
+        self._max_gap_seconds = max_gap_seconds
         self._feature_engine_path = Path(feature_engine_path) if feature_engine_path is not None else None
-        if self._feature_engine_path is not None:
+        if feature_type == "clip":
+            self._feature_extractor = CLIPTensorRTFeatureExtractor(engine_path=self._feature_engine_path, device=self._device)
+        elif self._feature_engine_path is not None:
             self._feature_extractor = ResNet50TensorRTFeatureExtractor(
                 engine_path=self._feature_engine_path,
                 device=self._device,
@@ -308,6 +375,10 @@ class MTRSAPTensorRTBackend:
             "stride": self._stride,
             "model_seq_len": self._model_seq_len,
             "device": str(self._device),
+            "feature_type": self._feature_type,
+            "feature_hz": self._feature_hz,
+            "model_output": self._model_output,
+            "min_features": self._min_features if self._feature_hz > 0 else None,
             "feature_extractor": {
                 "name": self._feature_extractor.name,
                 "output_dim": self._feature_extractor.output_dim,
@@ -344,6 +415,8 @@ class MTRSAPTensorRTBackend:
             raise ValueError("stream_id must be provided for activity inference.")
         if image_bgr.ndim != 3 or image_bgr.shape[2] != 3:
             raise ValueError("Expected image_bgr to have shape [H, W, 3].")
+        if self._feature_hz > 0:
+            return self._infer_stream_frame_timed(stream_id, image_bgr, frame_id, timestamp)
 
         feature_start = time.perf_counter()
         feature = self._feature_extractor.extract(image_bgr)
@@ -438,6 +511,96 @@ class MTRSAPTensorRTBackend:
         )
         state.mark_inference(result)
         return result
+
+    @staticmethod
+    def _stream_time(timestamp: Optional[str]) -> float:
+        """Frame time in seconds: the request timestamp if numeric (capture/send time), else server clock."""
+        if timestamp is not None:
+            try:
+                return float(timestamp)
+            except (TypeError, ValueError):
+                pass
+        return time.monotonic()
+
+    def _predict(self, features: torch.Tensor):
+        with torch.inference_mode():
+            if self._device.type == "cuda":
+                start_event = torch.cuda.Event(enable_timing=True)
+                end_event = torch.cuda.Event(enable_timing=True)
+                start_event.record()
+                out = run_model_once(self._module, features)
+                end_event.record()
+                torch.cuda.synchronize(self._device)
+                inference_ms = float(start_event.elapsed_time(end_event))
+            else:
+                infer_start = time.perf_counter()
+                out = run_model_once(self._module, features)
+                inference_ms = (time.perf_counter() - infer_start) * 1000.0
+        if isinstance(out, (list, tuple)):
+            out = out[0]
+        if out.ndim != 2:
+            raise RuntimeError(f"Expected activity output shape [B, C], got {tuple(out.shape)}")
+        probabilities = out.float() if self._model_output == "probs" else out.float().softmax(dim=-1)
+        score, class_id = probabilities[0].max(dim=-1)
+        class_idx = int(class_id.item())
+        labels = self._get_class_names(num_classes=int(probabilities.shape[1]))
+        prediction = ActivityPrediction(
+            label=labels[class_idx],
+            class_id=class_idx,
+            score=float(score.item()),
+            window_size=self._window_size,
+            feature_dim=self._feature_extractor.output_dim,
+        )
+        return prediction, inference_ms
+
+    def _infer_stream_frame_timed(
+        self,
+        stream_id: str,
+        image_bgr: np.ndarray,
+        frame_id: Optional[str],
+        timestamp: Optional[str],
+    ) -> ActivityInferenceResult:
+        """cardiac_v2 path: features on a fixed feature_hz clock, one prediction every `stride` features.
+        Responses that do not run the model carry the latest prediction (status says why)."""
+        t = self._stream_time(timestamp)
+        state = self._stream_store.get(stream_id)
+        if state.last_frame_time is not None and (
+            t - state.last_frame_time > self._max_gap_seconds or t < state.last_frame_time - 0.5
+        ):
+            state.clear()  # stall or clock jump: old context no longer describes "now"
+        ticks = state.consume_ticks(t, 1.0 / self._feature_hz)
+
+        def result(status, feature_ms=0.0, inference_ms=None, activity=None):
+            last = state.last_result.activity if state.last_result is not None else None
+            return ActivityInferenceResult(
+                model_name=self.model_name, stream_id=stream_id, frame_id=frame_id, timestamp=timestamp,
+                status=status, buffer_size=state.buffer_size, window_size=self._window_size, stride=self._stride,
+                feature_dim=self._feature_extractor.output_dim, frames_seen=state.frames_seen,
+                feature_extraction_ms=feature_ms, inference_ms=inference_ms,
+                activity=activity if activity is not None else last,
+            )
+
+        if ticks == 0:
+            return result("skipped")  # between feature ticks: no GPU work
+
+        feature_start = time.perf_counter()
+        feature = self._feature_extractor.extract(image_bgr)
+        feature_ms = (time.perf_counter() - feature_start) * 1000.0
+        for _ in range(min(ticks, self._window_size)):
+            state.append_feature(feature)
+
+        if state.buffer_size < self._min_features:
+            return result("buffering", feature_ms)
+        if state.last_inference_frame_idx is not None and state.frames_seen - state.last_inference_frame_idx < self._stride:
+            return result("stride_wait", feature_ms)
+
+        window = state.padded_window(self._window_size).unsqueeze(0).to(device=self._device, dtype=torch.float32)
+        if self._model_seq_len is not None:
+            window = adjust_seq_len(window.contiguous(), self._model_seq_len)
+        prediction, inference_ms = self._predict(window.contiguous())
+        res = result("ready", feature_ms, inference_ms, prediction)
+        state.mark_inference(res)
+        return res
 
     def reset_stream(self, stream_id: str) -> bool:
         if not stream_id:

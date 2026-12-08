@@ -4,9 +4,16 @@ ENV PYTHONUNBUFFERED=1
 ENV APP_HOME=/workspace/EgoEMS
 ENV BACKEND=detr-trt
 ENV ENGINE_PATH=/workspace/EgoEMS/Tools/inference/checkpoints/ems_finetuned_detr_trt.ts
-ENV ACTIVITY_ENGINE_PATH=/workspace/EgoEMS/Tools/inference/checkpoints/mtrsap_30frames_window_resnet_trt.ts
-ENV ACTIVITY_FEATURE_ENGINE_PATH=/workspace/EgoEMS/Tools/inference/checkpoints/resnet50_feature_extractor_trt.ts
-ENV ACTIVITY_CLASS_MAP_PATH=/workspace/EgoEMS/Tools/inference/conversion/action_class_mapping.json
+# Activity model: cardiac_v2 (CLIP ViT-B/32 features at 10 Hz, 3 s window, 3-head ensemble, 12 classes).
+# Roll back to v1 (ResNet50, every frame) by overriding the ACTIVITY_* variables - see README.
+ENV ACTIVITY_ENGINE_PATH=/workspace/EgoEMS/Tools/inference/checkpoints/mtrsap_cardiac_v2_ensemble_trt.ts
+ENV ACTIVITY_FEATURE_ENGINE_PATH=/workspace/EgoEMS/Tools/inference/checkpoints/clip_vitb32_visual_trt.ts
+ENV ACTIVITY_CLASS_MAP_PATH=/workspace/EgoEMS/Tools/inference/conversion/cardiac_v2_class_mapping.json
+ENV ACTIVITY_FEATURE_TYPE=clip
+ENV ACTIVITY_FEATURE_HZ=10
+ENV ACTIVITY_MODEL_OUTPUT=probs
+ENV ACTIVITY_MIN_FEATURES=10
+ENV ACTIVITY_MAX_GAP_SECONDS=2.0
 ENV SERVER_HOST=0.0.0.0
 ENV SERVER_PORT=8000
 ENV DEVICE=cuda
@@ -16,7 +23,7 @@ ENV DETECTION_THRESHOLD=0.7
 ENV ENGINE_HEIGHT=480
 ENV ENGINE_WIDTH=640
 ENV ACTIVITY_WINDOW_SIZE=30
-ENV ACTIVITY_STRIDE=1
+ENV ACTIVITY_STRIDE=10
 ENV ACTIVITY_MODEL_SEQ_LEN=
 ENV ACTIVITY_RESIZE_SHORT_SIDE=256
 ENV ACTIVITY_CENTER_CROP_SIZE=224
@@ -29,6 +36,9 @@ COPY checkpoints/ems_finetuned_detr_trt.ts /workspace/EgoEMS/Tools/inference/che
 COPY checkpoints/mtrsap_30frames_window_resnet_trt.ts /workspace/EgoEMS/Tools/inference/checkpoints/mtrsap_30frames_window_resnet_trt.ts
 COPY checkpoints/resnet50_feature_extractor_trt.ts /workspace/EgoEMS/Tools/inference/checkpoints/resnet50_feature_extractor_trt.ts
 COPY conversion/action_class_mapping.json /workspace/EgoEMS/Tools/inference/conversion/action_class_mapping.json
+COPY checkpoints/clip_vitb32_visual_trt.ts /workspace/EgoEMS/Tools/inference/checkpoints/clip_vitb32_visual_trt.ts
+COPY checkpoints/mtrsap_cardiac_v2_ensemble_trt.ts /workspace/EgoEMS/Tools/inference/checkpoints/mtrsap_cardiac_v2_ensemble_trt.ts
+COPY conversion/cardiac_v2_class_mapping.json /workspace/EgoEMS/Tools/inference/conversion/cardiac_v2_class_mapping.json
 COPY servers/container_inference_server.py /workspace/EgoEMS/Tools/inference/servers/container_inference_server.py
 COPY servers/container_inference /workspace/EgoEMS/Tools/inference/servers/container_inference
 

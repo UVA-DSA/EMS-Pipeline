@@ -25,6 +25,11 @@ ACTIVITY_MODEL_SEQ_LEN="${ACTIVITY_MODEL_SEQ_LEN:-}"
 ACTIVITY_RESIZE_SHORT_SIDE="${ACTIVITY_RESIZE_SHORT_SIDE:-256}"
 ACTIVITY_CENTER_CROP_SIZE="${ACTIVITY_CENTER_CROP_SIZE:-224}"
 ACTIVITY_FEATURE_WEIGHTS="${ACTIVITY_FEATURE_WEIGHTS:-imagenet1k_v1}"
+ACTIVITY_FEATURE_TYPE="${ACTIVITY_FEATURE_TYPE:-resnet50}"
+ACTIVITY_FEATURE_HZ="${ACTIVITY_FEATURE_HZ:-0}"
+ACTIVITY_MODEL_OUTPUT="${ACTIVITY_MODEL_OUTPUT:-logits}"
+ACTIVITY_MIN_FEATURES="${ACTIVITY_MIN_FEATURES:-}"
+ACTIVITY_MAX_GAP_SECONDS="${ACTIVITY_MAX_GAP_SECONDS:-2.0}"
 SERVER_ENTRYPOINT="${APP_HOME}/Tools/inference/servers/container_inference_server.py"
 
 if [[ ! -d "${APP_HOME}" ]]; then
@@ -78,6 +83,8 @@ if [[ -n "${ACTIVITY_ENGINE_PATH}" ]]; then
   fi
   echo "[server] act window : ${ACTIVITY_WINDOW_SIZE}"
   echo "[server] act stride : ${ACTIVITY_STRIDE}"
+  echo "[server] act feat ty: ${ACTIVITY_FEATURE_TYPE} @ ${ACTIVITY_FEATURE_HZ} Hz (0 = every frame)"
+  echo "[server] act output : ${ACTIVITY_MODEL_OUTPUT}"
 else
   echo "[server] activity   : disabled"
 fi
@@ -104,7 +111,14 @@ if [[ -n "${ACTIVITY_ENGINE_PATH}" ]]; then
     --activity-resize-short-side "${ACTIVITY_RESIZE_SHORT_SIDE}"
     --activity-center-crop-size "${ACTIVITY_CENTER_CROP_SIZE}"
     --activity-feature-weights "${ACTIVITY_FEATURE_WEIGHTS}"
+    --activity-feature-type "${ACTIVITY_FEATURE_TYPE}"
+    --activity-feature-hz "${ACTIVITY_FEATURE_HZ}"
+    --activity-model-output "${ACTIVITY_MODEL_OUTPUT}"
+    --activity-max-gap-seconds "${ACTIVITY_MAX_GAP_SECONDS}"
   )
+  if [[ -n "${ACTIVITY_MIN_FEATURES}" ]]; then
+    args+=(--activity-min-features "${ACTIVITY_MIN_FEATURES}")
+  fi
 
   if [[ -n "${ACTIVITY_FEATURE_ENGINE_PATH}" ]]; then
     args+=(

@@ -14,6 +14,9 @@ class ActivityStreamState:
     frames_seen: int = 0
     last_inference_frame_idx: Optional[int] = None
     last_result: Optional[ActivityInferenceResult] = None
+    # time-based sampling (feature_hz > 0): stream time of the last frame and of the next feature tick
+    last_frame_time: Optional[float] = None
+    next_tick_time: Optional[float] = None
 
     def __post_init__(self) -> None:
         self.features = deque(maxlen=self.window_size)
@@ -25,6 +28,31 @@ class ActivityStreamState:
     def append_feature(self, feature: torch.Tensor) -> None:
         self.features.append(feature)
         self.frames_seen += 1
+
+    def clear(self) -> None:
+        """Drop buffered context (e.g. after a stream stall) but keep the last prediction."""
+        self.features.clear()
+        self.last_inference_frame_idx = None
+        self.last_frame_time = None
+        self.next_tick_time = None
+
+    def consume_ticks(self, t: float, period: float) -> int:
+        """Number of feature ticks (every `period` s of stream time) due at time t."""
+        if self.next_tick_time is None:
+            self.next_tick_time = t
+        ticks = 0
+        while self.next_tick_time <= t + 1e-6:
+            ticks += 1
+            self.next_tick_time += period
+        self.last_frame_time = t
+        return ticks
+
+    def padded_window(self, window_size: int) -> torch.Tensor:
+        """[window_size, F]; left-padded by repeating the oldest feature while the buffer fills
+        (the activity model was trained this way at stream start)."""
+        feats = list(self.features)
+        feats = [feats[0]] * (window_size - len(feats)) + feats
+        return torch.stack(feats, dim=0)
 
     def should_infer(self, stride: int) -> bool:
         if self.buffer_size < self.window_size:

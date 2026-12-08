@@ -35,6 +35,11 @@ def build_activity_backend(args: argparse.Namespace) -> Optional[MTRSAPTensorRTB
         feature_engine_path=args.activity_feature_engine,
         feature_extractor_weights=args.activity_feature_weights,
         device=args.device,
+        feature_type=args.activity_feature_type,
+        feature_hz=args.activity_feature_hz,
+        model_output=args.activity_model_output,
+        min_features=args.activity_min_features,
+        max_gap_seconds=args.activity_max_gap_seconds,
     )
 
 
@@ -202,6 +207,26 @@ def build_parser(default_detr_engine: Path, default_activity_class_map: Path) ->
         default="imagenet1k_v1",
         choices=["imagenet1k_v1", "none"],
         help="Weights used by the current ResNet50 feature extractor implementation.",
+    )
+    parser.add_argument(
+        "--activity-feature-type", type=str, default="resnet50", choices=["resnet50", "clip"],
+        help="Frame feature extractor: resnet50 (v1 model) or clip (cardiac_v2; needs --activity-feature-engine).",
+    )
+    parser.add_argument(
+        "--activity-feature-hz", type=float, default=0.0,
+        help="0 = one feature per received frame (v1). >0 = sample features at this rate from frame timestamps (cardiac_v2: 10).",
+    )
+    parser.add_argument(
+        "--activity-model-output", type=str, default="logits", choices=["logits", "probs"],
+        help="Whether the activity engine outputs logits (softmax applied) or probabilities (cardiac_v2 ensemble).",
+    )
+    parser.add_argument(
+        "--activity-min-features", type=int, default=None,
+        help="Timed mode: start predicting once this many features are buffered (left-padded). Default: window size.",
+    )
+    parser.add_argument(
+        "--activity-max-gap-seconds", type=float, default=2.0,
+        help="Timed mode: reset a stream's buffer if consecutive frames are further apart than this.",
     )
     return parser
 

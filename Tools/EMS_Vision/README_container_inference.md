@@ -39,6 +39,7 @@ Start here:
   - [New PC Setup: Start The Inference Server](#start-the-inference-server)
   - [New PC Setup: Validate The Server](#validate-the-server)
   - [New PC Setup: Basic Operations](#basic-operations)
+- [Cardiac v2 Activity Model (CLIP, 10 Hz) - Setup](#cardiac-v2-activity-model-clip-10-hz---setup)
 - [Build From Source (Optional)](#build-from-source-optional)
   - [Build From Source: Convert Checkpoints To TensorRT Engines](#convert-checkpoints-to-tensorrt-engines)
   - [Build From Source: Build Context](#build-context)
@@ -217,6 +218,82 @@ Stop container:
 docker stop egoems-inference-server
 ```
 
+## Cardiac v2 Activity Model (CLIP, 10 Hz) - Setup
+
+The image now defaults to the **cardiac_v2** activity model (trained in the EgoExoEMS repo,
+`Benchmarks/ActionRecognition/MTRSAP/cardiac_v2`):
+
+| | v1 (previous) | cardiac_v2 (default) |
+|---|---|---|
+| frame features | ResNet50, every received frame | CLIP ViT-B/32, **10 Hz on a timestamp clock** |
+| window | last 30 features | last 30 features = 3 s |
+| prediction | every frame | **once per second** (between predictions the response carries the latest one) |
+| model | 1 MTRSAP head, logits | ensemble of 3 MTRSAP heads, probabilities |
+| classes | 14 | 12 (cardiac-arrest keysteps + `no_action`) |
+| test macro-F1 (12 classes) | 0.476 | **0.606** |
+
+Frames do not need to arrive at 30 fps. Features are sampled every 100 ms of stream time, using the
+request timestamp (`x-timestamp`, seconds; the demo client already sends `time.time()`), or server time
+if the timestamp is not numeric. Missed ticks (slow input) repeat the latest feature, so the window always
+covers 3 s. A gap of more than 2 s (`ACTIVITY_MAX_GAP_SECONDS`) resets the stream buffer.
+
+### 1. Put the model files in place
+
+Copy the cardiac_v2 deployment bundle (`egoems_cardiac_v2_deploy_bundle/`, ~1 GB) to
+`Tools/EMS_Vision/checkpoints/cardiac_v2/` (git-ignored):
+
+```bash
+rsync -avP <user>@<cluster>:/scratch/cjh9fw/egoems_cardiac_v2_deploy_bundle/ Tools/EMS_Vision/checkpoints/cardiac_v2/
+```
+
+It contains the CLIP image-encoder weights (`clip_vitb32/clip_vitb32_visual_state_dict.pt`), the three heads
+(`mtrsap_cardiac_v2/heads/head_seed{0,1,2}.pt`), reference data used by the checks below, and ONNX copies.
+
+### 2. Convert to TensorRT on the deployment machine
+
+```bash
+cd /path/to/EMS-Pipeline
+docker run --rm --gpus all -it -v "$PWD/Tools/EMS_Vision":/workspace/EgoEMS/Tools/inference \
+  -w /workspace/EgoEMS/Tools/inference nvcr.io/nvidia/pytorch:26.02-py3 bash
+# inside the container:
+python conversion/CLIP_to_tensorRT.py --fp16                 # -> checkpoints/clip_vitb32_visual_trt.ts
+python conversion/MTRSAP_ensemble_to_tensorRT.py             # -> checkpoints/mtrsap_cardiac_v2_ensemble_trt.ts
+python conversion/verify_cardiac_v2_engines.py               # must print ALL CHECKS PASSED
+```
+
+`verify_cardiac_v2_engines.py` checks the server's own preprocessing, the CLIP engine and the ensemble
+engine against real reference frames/windows from the bundle. If the CLIP check fails with `--fp16`,
+reconvert without it.
+
+Optional end-to-end check of the server logic on a video (no HTTP), with app-like irregular frame rate:
+
+```bash
+python tests/simulate_activity_stream.py --video <raw_trimmed_video.mp4> --backend trt --fps-mode jitter
+```
+
+### 3. Build and run
+
+```bash
+docker build -f Tools/EMS_Vision/servers/Dockerfile -t keshara2032/egoems-inference-server:latest Tools/EMS_Vision
+docker run --gpus all --rm -d --name egoems-inference-server -p 8000:8000 keshara2032/egoems-inference-server:latest
+```
+
+The build still needs the DETR engine and the v1 activity engines in `checkpoints/` (kept for rollback).
+The demo GUI starts this image with no extra settings, so the cardiac_v2 defaults apply.
+To build under another tag, set `EMS_INFERENCE_IMAGE` for the GUI.
+
+### Roll back to the v1 activity model
+
+```bash
+docker run --gpus all --rm -d --name egoems-inference-server -p 8000:8000 \
+  -e ACTIVITY_ENGINE_PATH=/workspace/EgoEMS/Tools/inference/checkpoints/mtrsap_30frames_window_resnet_trt.ts \
+  -e ACTIVITY_FEATURE_ENGINE_PATH=/workspace/EgoEMS/Tools/inference/checkpoints/resnet50_feature_extractor_trt.ts \
+  -e ACTIVITY_CLASS_MAP_PATH=/workspace/EgoEMS/Tools/inference/conversion/action_class_mapping.json \
+  -e ACTIVITY_FEATURE_TYPE=resnet50 -e ACTIVITY_FEATURE_HZ=0 -e ACTIVITY_MODEL_OUTPUT=logits \
+  -e ACTIVITY_STRIDE=1 -e ACTIVITY_MIN_FEATURES= \
+  keshara2032/egoems-inference-server:latest
+```
+
 ## Build From Source (Optional)
 
 Use this path when you want a complete source-based workflow:
@@ -346,8 +423,8 @@ The current image bakes in:
 
 - server code under `Tools/inference/servers/...`
 - the default DETR TensorRT engine
-- the default MTRSAP TensorRT engine
-- the default ResNet50 TensorRT feature extractor
+- the cardiac_v2 activity engines (CLIP ViT-B/32 feature extractor + 3-head MTRSAP ensemble) and their class map (default)
+- the v1 MTRSAP engine and ResNet50 feature extractor (for rollback via environment variables)
 
 That means:
 
@@ -592,11 +669,15 @@ Examples:
 
 ### Response States
 
-The activity endpoint can return three statuses:
+The activity endpoint can return these statuses:
 
 - `buffering`
 - `stride_wait`
 - `ready`
+- `skipped` (timed mode only: the frame fell between 10 Hz feature ticks, so no GPU work was done)
+
+In timed mode (`ACTIVITY_FEATURE_HZ > 0`, the cardiac_v2 default), `stride_wait` and `skipped` responses
+also carry the most recent prediction in `activity`, so clients can display it on every frame.
 
 `buffering` means:
 
@@ -733,6 +814,11 @@ The server does not fuse these responses for you.
 - `ACTIVITY_RESIZE_SHORT_SIDE`
 - `ACTIVITY_CENTER_CROP_SIZE`
 - `ACTIVITY_FEATURE_WEIGHTS`
+- `ACTIVITY_FEATURE_TYPE`: `clip` (cardiac_v2, default) or `resnet50` (v1)
+- `ACTIVITY_FEATURE_HZ`: `10` = features on a 10 Hz timestamp clock (default); `0` = one feature per received frame (v1)
+- `ACTIVITY_MODEL_OUTPUT`: `probs` (cardiac_v2 ensemble, default) or `logits` (v1)
+- `ACTIVITY_MIN_FEATURES`: timed mode; first prediction after this many features (default 10 = 1 s, left-padded)
+- `ACTIVITY_MAX_GAP_SECONDS`: timed mode; frame gap that resets the stream buffer (default 2.0)
 
 ### Example DETR-Only Override
 
