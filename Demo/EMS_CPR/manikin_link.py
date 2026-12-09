@@ -14,6 +14,10 @@ States: searching, connecting, waiting, streaming, stalled, reconnecting,
 adapter_off, error. Only "streaming" means data is flowing.
 
 BLE robustness (see README "Manikin connection"):
+- Heartbeat: the firmware (Wireless-CPR-Manikin @87d0334 and later) hangs up
+  on an app that doesn't write its keepalive characteristic at least every
+  6 s; we write it every KEEPALIVE_S from connect until teardown. Older
+  firmware without the characteristic still works (logged once, then skipped).
 - Stale connections: if a previous run crashed, BlueZ can still hold the
   connection, and the node (one connection at a time) stops advertising, so
   no scan finds it. On start, and after repeated failed searches, we ask
@@ -54,6 +58,8 @@ ManikinSample = namedtuple(
 # Must match the firmware (firmware/src/ble_comm.c in Wireless-CPR-Manikin).
 SERVICE_UUID = "2ed86a94-a463-4cbd-8bd6-f0824bf8918d"
 SAMPLE_UUID = "f523630c-ec40-4425-92b3-ae69f4a43bb1"
+KEEPALIVE_UUID = "4a788e6d-3e08-4f25-8b66-7364c9ca45c6"  # any write = heartbeat
+KEEPALIVE_S = 2.0  # the node disconnects after 6 s without one
 DEVICE_NAME_PREFIX = "Wireless_CPR_Node"
 PACKET_FMT = "<IIBbB"  # seq u32, device_ts_ms u32, range_mm u8, rssi_dbm i8, tx_drops u8
 PACKET_LEN = struct.calcsize(PACKET_FMT)  # 11; calibration firmware appends 2 bytes
@@ -403,6 +409,7 @@ class BleManikinLink(ManikinLink):
             lost.set()
 
         self.report("connecting", device.address)
+        heartbeat = None
         client = BleakClient(device, disconnected_callback=on_disconnect,
                              services=[SERVICE_UUID], timeout=self.CONNECT_TIMEOUT_S)
         try:
@@ -410,10 +417,40 @@ class BleManikinLink(ManikinLink):
             self.address = device.address
             self._clock.reset()
             self._begin_connection(device.address)
+            # The node's 6 s heartbeat timer starts at connect, so beat before subscribing.
+            heartbeat = asyncio.ensure_future(self._keepalive(client))
             await asyncio.wait_for(client.start_notify(SAMPLE_UUID, self._on_notify), 5.0)
             await self._supervise(lost, reason)
         finally:
+            if heartbeat is not None:
+                heartbeat.cancel()
             await self._teardown(client)
+
+    async def _keepalive(self, client):
+        """Tell the node every KEEPALIVE_S that we're still reading."""
+        try:  # connect() already discovered the services
+            supported = client.services.get_characteristic(KEEPALIVE_UUID) is not None
+        except Exception:
+            supported = True  # can't tell; try writing anyway
+        if not supported:
+            print("[ManikinLink] firmware has no keepalive characteristic "
+                  "(older than Wireless-CPR-Manikin @87d0334); not sending heartbeats")
+            return
+        failures = 0
+        while client.is_connected:
+            try:
+                await asyncio.wait_for(
+                    client.write_gatt_char(KEEPALIVE_UUID, b"\x01", response=False), 1.0)
+                failures = 0
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                # The node allows 6 s, so one missed beat is harmless; the stall
+                # watchdog handles a link that is really gone.
+                failures += 1
+                if failures == 1:
+                    print(f"[ManikinLink] heartbeat write failed ({type(exc).__name__}: {exc})")
+            await asyncio.sleep(KEEPALIVE_S)
 
     async def _teardown(self, client):
         self._streaming = False

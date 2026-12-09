@@ -63,11 +63,23 @@ so a stuck Bluetooth stack can never freeze the GUI.
 | Situation | What happens |
 |---|---|
 | Manikin off / out of range | keeps scanning; pill "Searching for manikin…" |
+| Firmware heartbeat (Wireless-CPR-Manikin @87d0334+) | the node hangs up on an app that doesn't write its keepalive characteristic for 6 s; we write it every 2 s from connect. Older firmware without it still works |
 | Connection drops | reconnects to the same address first, retry backoff 0.5 → 5 s, never gives up |
 | Connected but no data (link degraded) | "no data" warning after 1 s, forced reconnect after 2.5 s (before the firmware's 4 s supervision timeout) |
-| Previous run crashed and BlueZ still holds the connection (the manikin stops advertising) | on start, and after every 3 failed searches, the stale connection is released over D-Bus |
+| Previous run crashed and BlueZ still holds the connection (the manikin stops advertising) | on start, and after every 3 failed searches, the stale connection is released over D-Bus. Newer firmware also frees itself 6 s after heartbeats stop |
 | Bluetooth turned off / no adapter / bluetoothd down | pill "Bluetooth off" with the reason; resumes by itself when it's back |
 | A BlueZ call hangs | every call has a timeout; stop escalates to SIGTERM then SIGKILL |
+
+Manikin's blue LED (firmware @87d0334+): **blinking** = advertising, waiting
+for a connection; **solid** = an app is connected and streaming. Solid while
+CognitiveEMS isn't connected means another app (e.g. the standalone
+visualizer) holds the node; it is released 6 s after that app closes.
+
+After reflashing the manikin, recalibrate: @87d0334 changed the range offset
+(16 → 9 mm, rest reads ~92 mm) and doubled sensor averaging, so older saved
+calibrations are ~7 mm off and overestimate noise. Saving calibrations is only
+in the visualizer on Wireless-CPR-Manikin's `calibration-export` branch (not
+merged into its `main`), so calibrate with that branch's visualizer.
 | GUI crashes or is killed | the manikin process gets SIGTERM from the kernel and disconnects cleanly |
 
 The Arduino link auto-detects the port (`/dev/serial/by-id/*arduino*`, then
@@ -97,8 +109,8 @@ and a pause, at good / too slow and shallow / too fast and deep settings.
 |---|---|
 | `manikin_link.py` | BLE, serial and simulated links; reconnect logic; `DeviceClock` |
 | `manikin_process.py` | the process: plausibility, tracking, validity gate, GUI messages, glasses feed, recording |
-| `cpr_calibration.py` | saved calibrations (identical copy in Wireless-CPR-Manikin) |
-| `cpr_tracking.py`, `cpr_session.py` | vendored from Wireless-CPR-Manikin @8ca523e (compression detection, Red Cross feedback); change them there first |
+| `cpr_calibration.py` | saved calibrations (identical copy on Wireless-CPR-Manikin's `calibration-export` branch @0ed9c67) |
+| `cpr_tracking.py`, `cpr_session.py` | vendored from Wireless-CPR-Manikin `main` @87d0334 (unchanged since 8ca523e) (compression detection, Red Cross feedback); change them there first |
 | `cpr_depth_reader.py`, `cpr_data_visualizer.py` | original Arduino tools (below); `parse_arduino_line` is used by the serial link |
 | `../GUI/manikin_stream.py`, `../GUI/cpr_widgets.py` | GUI side: process manager, waveform and tiles |
 

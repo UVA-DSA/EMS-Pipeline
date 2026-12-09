@@ -1543,7 +1543,7 @@ class MainWindow(QWidget):
         self.CprSubLabel.setText(MANIKIN_SOURCE_LABELS.get(source, source))
         self.CprWave.set_live(False)
         self.CprWave.clear()
-        self.CprWave.set_message("Press Start to connect")
+        self.CprWave.set_disconnected()
         for tile in (self.CprRateTile, self.CprDepthTile, self.CprCountTile):
             tile.set_value("–", "", "idle")
         if source == "sim":

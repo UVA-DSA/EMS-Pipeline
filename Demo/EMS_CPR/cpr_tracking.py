@@ -1,4 +1,4 @@
-# Vendored verbatim from Wireless-CPR-Manikin (Python-EMS/visualizer/cpr_tracking.py @ 8ca523e).
+# Vendored verbatim from Wireless-CPR-Manikin (Python-EMS/visualizer/cpr_tracking.py @ 87d0334).
 # Keep in sync with that repo: change it there first, then copy it here.
 """Sample type, range-to-depth parsing and compression detection for the CPR manikin.
 

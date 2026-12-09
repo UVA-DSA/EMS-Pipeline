@@ -1,4 +1,4 @@
-# Vendored verbatim from Wireless-CPR-Manikin (Python-EMS/visualizer/cpr_session.py @ 8ca523e).
+# Vendored verbatim from Wireless-CPR-Manikin (Python-EMS/visualizer/cpr_session.py @ 87d0334).
 # Keep in sync with that repo: change it there first, then copy it here.
 """
 cpr_session.py

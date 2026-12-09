@@ -39,6 +39,7 @@ class CprWaveformView(QWidget):
         self._samples = deque()   # (t, depth_mm or None)
         self._peaks = deque()     # (t, depth_mm)
         self._message = ""
+        self._disconnected = False  # idle: show a "Disconnected" sign instead of a message
         self._timer = QTimer(self)
         self._timer.setInterval(int(1000 / self.FPS))
         self._timer.timeout.connect(self.update)
@@ -63,8 +64,16 @@ class CprWaveformView(QWidget):
         self._trim()
 
     def set_message(self, text):
-        if text != self._message:
+        if text != self._message or self._disconnected:
             self._message = text
+            self._disconnected = False
+            self.update()
+
+    def set_disconnected(self):
+        """Not connected: plain icon and "Disconnected" (nothing that looks clickable)."""
+        if not self._disconnected:
+            self._disconnected = True
+            self._message = ""
             self.update()
 
     def clear(self):
@@ -155,7 +164,9 @@ class CprWaveformView(QWidget):
                 painter.drawEllipse(QPointF(x_of(t), y_of(depth)), 3.5, 3.5)
         painter.restore()
 
-        if self._message:
+        if self._disconnected:
+            self._paint_disconnected(painter, rect, plot)
+        elif self._message:
             font = QFont(self.font())
             font.setWeight(QFont.DemiBold)
             painter.setFont(font)
@@ -169,6 +180,43 @@ class CprWaveformView(QWidget):
             painter.drawText(box.adjusted(10, 0, -10, 0), Qt.AlignCenter,
                              metrics.elidedText(self._message, Qt.ElideRight, int(box.width() - 20)))
         painter.end()
+
+    def _paint_disconnected(self, painter, rect, plot):
+        """Fade the empty plot; centre a broken-link icon above "Disconnected"."""
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(251, 252, 253, 190))
+        painter.drawRoundedRect(rect, 8, 8)
+
+        muted = QColor(theme.TEXT_MUTED)
+        font = QFont(self.font())
+        font.setWeight(QFont.DemiBold)
+        painter.setFont(font)
+        text_h = painter.fontMetrics().height()
+        icon = max(16.0, min(28.0, plot.height() - text_h - 14))
+        gap = 6
+        top = plot.center().y() - (icon + gap + text_h) / 2
+        cx, cy = plot.center().x(), top + icon / 2
+
+        # Broken link: two chain halves pulled apart on a diagonal, struck through.
+        painter.save()
+        painter.translate(cx, cy)
+        painter.rotate(-45)
+        pen = QPen(muted, max(1.6, icon * 0.09), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(Qt.NoBrush)
+        link_w, link_h = icon * 0.46, icon * 0.34
+        for x in (-icon * 0.56, icon * 0.10):
+            painter.drawRoundedRect(QRectF(x, -link_h / 2, link_w, link_h), link_h / 2, link_h / 2)
+        painter.restore()
+        half = icon * 0.48
+        painter.setPen(QPen(QColor("#fbfcfd"), pen.widthF() * 2.6, Qt.SolidLine, Qt.RoundCap))
+        painter.drawLine(QPointF(cx - half, cy - half), QPointF(cx + half, cy + half))
+        painter.setPen(pen)
+        painter.drawLine(QPointF(cx - half, cy - half), QPointF(cx + half, cy + half))
+
+        painter.setPen(muted)
+        painter.drawText(QRectF(plot.left(), top + icon + gap, plot.width(), text_h),
+                         Qt.AlignCenter, "Disconnected")
 
 
 class CprMetricTile(QFrame):
