@@ -46,8 +46,16 @@ from Utils.DSP.amplitude import Amplitude
 # from EMS_Agent.Interface import EMSTinyBERTSystem
 
 from EMS_Agent.protocol_manager import ProtocolManager
-from EMS_Speech.EMS_GSpeech.stream_manager import GoogleSpeechStreamManager
+from EMS_Speech.EMS_GSpeech.stream_manager import (
+    GoogleSpeechStreamManager,
+    configure_credentials as configure_google_credentials,
+    credentials_available as google_credentials_available,
+)
 from EMS_Speech.EMS_Whisper.stream_manager import SpeechProcessManager
+from EMS_Speech.EMS_AssemblyAI import (
+    AssemblyAISpeechStreamManager,
+    api_key_available as assemblyai_key_available,
+)
 from GUI.imu_stream import IMUStreamManager
 from GUI.inference_server import InferenceServerMonitor
 from GUI.manikin_stream import ManikinStreamManager, SOURCE_LABELS as MANIKIN_SOURCE_LABELS
@@ -63,6 +71,7 @@ from IO.audio_output import AudioStreamManager
 from Utils.GenUtils.genutils import InternetCheckThread, get_local_ipv4
 from Utils.process_guard import popen_die_with_parent_kwargs, terminate_child_processes
 from Utils.runtime_paths import demo_path, etc_path
+from Utils.env_config import API_KEY_NAMES, ENV_FILE, load_env_file
 from Utils import pipeline_config
 
 from IO import srt_receiver as sim_seb
@@ -72,6 +81,7 @@ from IO.feedback_engine import reset_feedback_engine
 from IO.cpr_engine import reset_cpr_engine
 
 from EMS_Vision.video_ml_client import VideoMLClient
+from EMS_Vision import claude_activity
 
 from GUI import theme
 from GUI.widgets import Card, CurrentPageStack, StatusPill, VideoView
@@ -385,8 +395,17 @@ class MainWindow(QWidget):
         self.RunStatusLabel = StatusPill("Idle", "neutral")
         self.RunStatusLabel.setToolTip("Pipeline state")
         header.addWidget(self.RunStatusLabel)
+        self.SceneTimePill = StatusPill("Scene Time --:--", "neutral")
+        self.SceneTimePill.setToolTip(
+            "Scene time: elapsed since Start was pressed (frozen at Stop)"
+        )
+        header.addWidget(self.SceneTimePill)
+        self._scene_started_at = None
+        self._scene_timer = QtCore.QTimer(self)
+        self._scene_timer.setInterval(1000)
+        self._scene_timer.timeout.connect(self._update_scene_time)
         self.InternetAvailLabel = StatusPill("Checking internet…", "neutral", icon="globe")
-        self.InternetAvailLabel.setToolTip("Internet connectivity (needed for Google Speech)")
+        self.InternetAvailLabel.setToolTip("Internet connectivity (needed for cloud speech: Google, AssemblyAI)")
         header.addWidget(self.InternetAvailLabel)
         self.InferencePill = StatusPill("Inference: checking…", "neutral", icon="server")
         self.InferencePill.setToolTip("Vision inference server (Docker)")
@@ -448,10 +467,28 @@ class MainWindow(QWidget):
         # ---- speech model ----
         speech_card = Card("Speech Recognition")
         self.GoogleSpeechRadioButton = QRadioButton("Google Speech (Cloud)", self)
-        self.GoogleSpeechRadioButton.setEnabled(True)
+        self.GoogleSpeechRadioButton.setEnabled(google_credentials_available())
+        if not google_credentials_available():
+            self.GoogleSpeechRadioButton.setToolTip(
+                "No Google credentials: set GOOGLE_APPLICATION_CREDENTIALS in Demo/.env "
+                "to the service-account JSON (see Demo/.env.example)"
+            )
         self.GoogleSpeechRadioButton.setChecked(False)
         self.GoogleSpeechRadioButton.toggled.connect(self.on_speech_mode_changed)
         speech_card.addWidget(self.GoogleSpeechRadioButton)
+
+        self.AssemblyAISpeechRadioButton = QRadioButton("AssemblyAI Medical (Cloud)", self)
+        self.AssemblyAISpeechRadioButton.setEnabled(assemblyai_key_available())
+        self.AssemblyAISpeechRadioButton.setToolTip(
+            "AssemblyAI real-time STT with Medical Mode. Billed only while a scene "
+            "is running and audio is streaming."
+            if assemblyai_key_available() else
+            "No AssemblyAI API key: set ASSEMBLYAI_API_KEY in Demo/.env "
+            "(see Demo/.env.example)"
+        )
+        self.AssemblyAISpeechRadioButton.setChecked(False)
+        self.AssemblyAISpeechRadioButton.toggled.connect(self.on_speech_mode_changed)
+        speech_card.addWidget(self.AssemblyAISpeechRadioButton)
 
         self.MLSpeechRadioButton = QRadioButton("OpenAI Whisper (Local)", self)
         self.MLSpeechRadioButton.setEnabled(True)
@@ -472,6 +509,34 @@ class MainWindow(QWidget):
         vu_row.addWidget(self.VUMeter, 1)
         speech_card.addLayout(vu_row)
         side.addWidget(speech_card)
+
+        # ---- activity recognition ----
+        activity_card = Card("Activity Recognition")
+        self.ActivityBackendBox = QComboBox()
+        for key, text in self.ACTIVITY_BACKEND_LABELS:
+            self.ActivityBackendBox.addItem(text, key)
+        cloud_ok = claude_activity.anthropic_key_available()
+        if not cloud_ok:
+            # Grey out the Claude options (index 0 is the local model).
+            for i in range(1, self.ActivityBackendBox.count()):
+                self.ActivityBackendBox.model().item(i).setEnabled(False)
+        self.ActivityBackendBox.setToolTip(
+            "Local: the on-device model (cardiac-arrest steps).\n"
+            "Cloud: Claude names the action from short video clips, including stroke checks, "
+            "vitals and ECG (~1.5 s behind; ~$0.50 per 3 min of video).\n"
+            "Hybrid: the local model; Claude is asked only while the local model is unsure "
+            "(~$0.10-0.20 per 3 min)."
+            if cloud_ok else
+            "Cloud and Hybrid need ANTHROPIC_API_KEY in Demo/.env (see Demo/.env.example)"
+        )
+        default_backend = getattr(pipeline_config, "activity_backend", "local")
+        if not cloud_ok:
+            default_backend = "local"
+        index = self.ActivityBackendBox.findData(default_backend)
+        self.ActivityBackendBox.setCurrentIndex(max(index, 0))
+        self.ActivityBackendBox.currentIndexChanged.connect(self.on_activity_backend_changed)
+        activity_card.addWidget(self.ActivityBackendBox)
+        side.addWidget(activity_card)
 
         # ---- modalities ----
         modality_card = Card("Modalities")
@@ -890,8 +955,30 @@ class MainWindow(QWidget):
     def _set_running(self, running):
         if running:
             self.RunStatusLabel.set_state("Running", "active")
+            self._start_scene_clock()
         else:
             self.RunStatusLabel.set_state("Idle", "neutral")
+            self._stop_scene_clock()
+
+    # ---- scene time (elapsed since Start, like EMS on-scene time) ----------
+    def _start_scene_clock(self):
+        self._scene_started_at = time.monotonic()
+        self._update_scene_time()
+        self._scene_timer.start()
+
+    def _stop_scene_clock(self):
+        self._scene_timer.stop()
+        if self._scene_started_at is not None:
+            self._update_scene_time(final=True)
+
+    def _update_scene_time(self, final=False):
+        if self._scene_started_at is None:
+            return
+        elapsed = int(time.monotonic() - self._scene_started_at)
+        hours, rem = divmod(elapsed, 3600)
+        minutes, seconds = divmod(rem, 60)
+        clock = f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes:02d}:{seconds:02d}"
+        self.SceneTimePill.set_state(f"Scene Time {clock}", "neutral" if final else "active")
 
     def _toggle_fullscreen(self):
         if self.isFullScreen():
@@ -921,7 +1008,7 @@ class MainWindow(QWidget):
         self._sync_audio_playback_process()
 
         self.SpeechProcess = None
-        self._start_speech_manager(use_google=self.GoogleSpeechRadioButton.isChecked())
+        self._start_speech_manager(self._selected_speech_backend())
 
         self.ProtocolProcess = ProtocolManager()
         self.ProtocolProcess.protocol_prediction.connect(self.UpdateProtocolBoxes)
@@ -934,9 +1021,29 @@ class MainWindow(QWidget):
         # VideoML is always active — start it unconditionally.
         self._start_video_ml_client()
 
+    ACTIVITY_BACKEND_LABELS = (
+        ("local", "Local model"),
+        ("cloud", "Cloud (Claude)"),
+        ("hybrid", "Hybrid"),
+    )
+
+    def _selected_activity_backend(self):
+        return self.ActivityBackendBox.currentData() or "local"
+
+    @pyqtSlot(int)
+    def on_activity_backend_changed(self, _index):
+        """Takes effect immediately, also during a scene (the next frame uses it)."""
+        backend = self._selected_activity_backend()
+        label = dict(self.ACTIVITY_BACKEND_LABELS).get(backend, backend)
+        self.UpdateMsgBox([f"Activity recognition: {label}"])
+        client = getattr(self, "VideoMLProcess", None)
+        if client is not None:
+            client.set_activity_backend(backend)
+
     def _start_video_ml_client(self):
         print("[GUI] Starting Video ML client...")
-        self.VideoMLProcess = VideoMLClient(self.VideoProcess.ml_queue)
+        self.VideoMLProcess = VideoMLClient(self.VideoProcess.ml_queue,
+                                            activity_backend=self._selected_activity_backend())
         # DirectConnection: set_overlay is a lock-protected setter, so it can run
         # in the ML thread without a round trip through the GUI event loop.
         self.VideoMLProcess.overlayUpdated.connect(
@@ -956,6 +1063,17 @@ class MainWindow(QWidget):
             return
 
         stream = self.smartglass_process.stdout
+        # Also keep the server log on disk: connection problems are intermittent
+        # and the terminal scrollback is usually gone by the time we look.
+        log_dir = "/tmp/ems_session_logs"
+        log_path = os.path.join(log_dir, time.strftime("smartglass_server_%Y%m%d_%H%M%S.log"))
+        try:
+            os.makedirs(log_dir, exist_ok=True)
+            log_file = open(log_path, "a", buffering=1)
+            print(f"[GUI] Smart glasses server log: {log_path}")
+        except OSError as exc:
+            print(f"[GUI] Could not open {log_path}: {exc}")
+            log_file = None
 
         def _drain_stdout():
             try:
@@ -963,8 +1081,13 @@ class MainWindow(QWidget):
                     if not line:
                         break
                     print(f"[SmartglassServer] {line.rstrip()}")
+                    if log_file is not None:
+                        log_file.write(line)
             except Exception as exc:
                 print(f"[GUI] Smartglass log reader stopped: {exc}")
+            finally:
+                if log_file is not None:
+                    log_file.close()
 
         self.smartglass_log_thread = threading.Thread(
             target=_drain_stdout,
@@ -1252,11 +1375,26 @@ class MainWindow(QWidget):
             self.video.setText('<font size="10" color="green"><b>Ready!</b></font>')
             self.video.setAlignment(QtCore.Qt.AlignCenter)
 
-    def _start_speech_manager(self, use_google: bool):
+    # backend name -> (manager class, message)
+    SPEECH_BACKENDS = {
+        "whisper": (SpeechProcessManager, "Switching to Whisper local model..."),
+        "google": (GoogleSpeechStreamManager, "Switching to Google Cloud Speech..."),
+        "assemblyai": (AssemblyAISpeechStreamManager, "Switching to AssemblyAI Medical..."),
+    }
+
+    def _selected_speech_backend(self):
+        if self.GoogleSpeechRadioButton.isChecked():
+            return "google"
+        if self.AssemblyAISpeechRadioButton.isChecked():
+            return "assemblyai"
+        return "whisper"
+
+    def _start_speech_manager(self, backend: str):
         """
         Tear down whatever speech manager is currently running and immediately
-        start the appropriate one. Both managers self-regulate: Whisper waits
-        for its pipe, Google loops on OutOfRange until audio arrives.
+        start the one for *backend*. All managers wait for audio on their own;
+        cloud managers additionally open sessions only while a scene is active
+        (see _set_speech_scene_active), so an idle app is never billed.
         """
         # Stop existing manager if any
         if hasattr(self, 'SpeechProcess') and self.SpeechProcess is not None:
@@ -1264,18 +1402,45 @@ class MainWindow(QWidget):
             self.SpeechProcess.stop()
             self.SpeechProcess = None
 
-        if use_google:
-            print('[GUI] Starting Google Cloud STT manager')
-            self.UpdateMsgBox(['Switching to Google Cloud Speech...'])
-            self.SpeechProcess = GoogleSpeechStreamManager()
-        else:
-            print('[GUI] Starting Whisper local model manager')
-            self.UpdateMsgBox(['Switching to Whisper local model...'])
-            self.SpeechProcess = SpeechProcessManager()
+        manager_cls, message = self.SPEECH_BACKENDS[backend]
+        print(f'[GUI] Starting speech backend: {backend}')
+        self.UpdateMsgBox([message])
+        self.SpeechProcess = manager_cls()
 
         self.SpeechProcess.transcript_ready.connect(self.update_transcript_widget)
         self.SpeechProcess.whisper_ready.connect(self.on_whisper_ready)
+        status_signal = getattr(self.SpeechProcess, "status_message", None)
+        if status_signal is not None:
+            status_signal.connect(self.on_speech_status)
         self.SpeechProcess.start()
+
+    @pyqtSlot(str)
+    def on_speech_status(self, message):
+        """Status/errors from the speech backend (e.g. Google connection problems)."""
+        self.UpdateMsgBox([message])
+
+    def _google_speech_allowed(self):
+        """Google Speech can be selected only with internet and credentials."""
+        return self.internet_available and google_credentials_available()
+
+    def _assemblyai_speech_allowed(self):
+        """AssemblyAI can be selected only with internet and an API key."""
+        return self.internet_available and assemblyai_key_available()
+
+    def _set_speech_selection_enabled(self, enabled):
+        """Enable/disable the speech backend choice (cloud ones only when usable)."""
+        self.MLSpeechRadioButton.setEnabled(enabled)
+        self.GoogleSpeechRadioButton.setEnabled(enabled and self._google_speech_allowed())
+        self.AssemblyAISpeechRadioButton.setEnabled(enabled and self._assemblyai_speech_allowed())
+
+    def _set_speech_scene_active(self, active):
+        """
+        Cloud speech backends stream (and bill) only while a scene is active:
+        from a successful Start until Stop. Whisper has no such gate.
+        """
+        set_active = getattr(self.SpeechProcess, "set_active", None)
+        if set_active is not None:
+            set_active(active)
 
     @pyqtSlot(bool)
     def on_speech_mode_changed(self, checked):
@@ -1286,8 +1451,7 @@ class MainWindow(QWidget):
         """
         if not checked:
             return
-        use_google = self.GoogleSpeechRadioButton.isChecked()
-        self._start_speech_manager(use_google)
+        self._start_speech_manager(self._selected_speech_backend())
 
     def UpdateDataSourceConfig(self, source=None):
         """Show the configuration page for the selected data source."""
@@ -1327,8 +1491,7 @@ class MainWindow(QWidget):
         self.StartButton.setEnabled(False)
         self.StopButton.setEnabled(True)
         self.DataSourceBox.setEnabled(False)
-        self.GoogleSpeechRadioButton.setEnabled(False)
-        self.MLSpeechRadioButton.setEnabled(False)
+        self._set_speech_selection_enabled(False)
         modalities = self._build_enabled_modalities()
 
         # Get data source and configuration
@@ -1352,8 +1515,7 @@ class MainWindow(QWidget):
                 self.StartButton.setEnabled(True)
                 self.StopButton.setEnabled(False)
                 self.DataSourceBox.setEnabled(True)
-                self.GoogleSpeechRadioButton.setEnabled(self.internet_available)
-                self.MLSpeechRadioButton.setEnabled(True)
+                self._set_speech_selection_enabled(True)
                 self.srt_client = None
                 return
         elif source == "smartglass":
@@ -1365,8 +1527,7 @@ class MainWindow(QWidget):
                 self.StartButton.setEnabled(True)
                 self.StopButton.setEnabled(False)
                 self.DataSourceBox.setEnabled(True)
-                self.GoogleSpeechRadioButton.setEnabled(self.internet_available)
-                self.MLSpeechRadioButton.setEnabled(True)
+                self._set_speech_selection_enabled(True)
                 return
 
 
@@ -1379,16 +1540,14 @@ class MainWindow(QWidget):
                 self.StartButton.setEnabled(True)
                 self.StopButton.setEnabled(False)
                 self.DataSourceBox.setEnabled(True)
-                self.GoogleSpeechRadioButton.setEnabled(self.internet_available)
-                self.MLSpeechRadioButton.setEnabled(True)
+                self._set_speech_selection_enabled(True)
                 return
             if not csv_path:
                 self.UpdateMsgBox(["ERROR: Please select a CSV file."])
                 self.StartButton.setEnabled(True)
                 self.StopButton.setEnabled(False)
                 self.DataSourceBox.setEnabled(True)
-                self.GoogleSpeechRadioButton.setEnabled(self.internet_available)
-                self.MLSpeechRadioButton.setEnabled(True)
+                self._set_speech_selection_enabled(True)
                 return
 
             config = {
@@ -1414,8 +1573,7 @@ class MainWindow(QWidget):
                 self.StartButton.setEnabled(True)
                 self.StopButton.setEnabled(False)
                 self.DataSourceBox.setEnabled(True)
-                self.GoogleSpeechRadioButton.setEnabled(self.internet_available)
-                self.MLSpeechRadioButton.setEnabled(True)
+                self._set_speech_selection_enabled(True)
                 self.srt_client = None
                 return
 
@@ -1423,6 +1581,7 @@ class MainWindow(QWidget):
             self._start_manikin()
 
         self._set_running(True)
+        self._set_speech_scene_active(True)
         print(f"Modalities: {modalities}")
         print(f"Source: {source}")
         print(f"Config: {config}")
@@ -1694,11 +1853,12 @@ class MainWindow(QWidget):
             if changed:
                 self.InternetAvailLabel.set_state("Internet available", "good")
                 if not self.StopButton.isEnabled():
-                    self.GoogleSpeechRadioButton.setEnabled(True)
+                    self._set_speech_selection_enabled(True)
         else:
             if changed:
                 self.InternetAvailLabel.set_state("No internet", "bad")
                 self.GoogleSpeechRadioButton.setEnabled(False)
+                self.AssemblyAISpeechRadioButton.setEnabled(False)
 
             if(not self.MLSpeechRadioButton.isChecked()):
                 # Switch to Whisper, then stop everything; the restart after
@@ -2062,8 +2222,12 @@ class MainWindow(QWidget):
         print("Stop pressed!")
         self.UpdateMsgBox(["Stopping!"])
         for widget in (self.StartButton, self.StopButton, self.DataSourceBox,
-                       self.GoogleSpeechRadioButton, self.MLSpeechRadioButton):
+                       self.GoogleSpeechRadioButton, self.AssemblyAISpeechRadioButton,
+                       self.MLSpeechRadioButton):
             widget.setEnabled(False)
+        # Close any cloud speech session now (stops billing) rather than
+        # after the sources have been torn down.
+        self._set_speech_scene_active(False)
         self.RunStatusLabel.set_state("Stopping…", "active")
 
         steps = self._take_source_stop_steps() + self._take_pipeline_stop_steps()
@@ -2079,8 +2243,7 @@ class MainWindow(QWidget):
         self.StartButton.setEnabled(True)
         self.StopButton.setEnabled(False)
         self.DataSourceBox.setEnabled(True)
-        self.GoogleSpeechRadioButton.setEnabled(self.internet_available)
-        self.MLSpeechRadioButton.setEnabled(True)
+        self._set_speech_selection_enabled(True)
         self._set_running(False)
 
         # Clear widgets
@@ -2359,14 +2522,27 @@ def get_resolution_multiple_screens():
 
     # now choose one
 
-def _configure_google_credentials():
-    if os.environ.get("GOOGLE_APPLICATION_CREDENTIALS"):
-        return
+def _configure_api_keys():
+    """Load Demo/.env (all API keys) and report which keys are present, never their values."""
+    load_env_file()
+    if not ENV_FILE.is_file():
+        print(f"[GUI] No {ENV_FILE}: copy .env.example to .env and add your API keys")
+    present = [name for name in API_KEY_NAMES if os.environ.get(name)]
+    missing = [name for name in API_KEY_NAMES if not os.environ.get(name)]
+    print(f"[GUI] API keys set: {', '.join(present) or 'none'}"
+          + (f" | not set: {', '.join(missing)}" if missing else ""))
+    _configure_google_credentials()
 
-    for candidate in (demo_path("service-account.json"),):
-        if candidate.exists():
-            os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = str(candidate)
-            return
+
+def _configure_google_credentials():
+    credentials = configure_google_credentials()
+    if credentials:
+        print(f"[GUI] Google Speech credentials: {credentials}")
+    else:
+        print(
+            "[GUI] No Google Speech credentials (GOOGLE_APPLICATION_CREDENTIALS in "
+            "Demo/.env); Google Speech disabled"
+        )
 
 
 def configure_runtime(argv=None):
@@ -2453,7 +2629,7 @@ def configure_runtime(argv=None):
 
     audiostream = True
     videostream = True
-    _configure_google_credentials()
+    _configure_api_keys()
 
 
 def run(argv=None):

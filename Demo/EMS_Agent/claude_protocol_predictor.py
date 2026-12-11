@@ -43,37 +43,8 @@ from pathlib import Path
 import anthropic
 
 
-# Demo/.env (this file is Demo/EMS_Agent/claude_protocol_predictor.py)
-ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
-
-
-def load_env_file(path=None):
-    """
-    Read KEY=VALUE lines from a .env file (default: Demo/.env) into os.environ.
-
-    Blank lines and # comments are skipped, an `export ` prefix and quotes
-    around the value are allowed. Variables already set in the environment
-    are left alone. Returns the names that were set from the file.
-    """
-    path = Path(path or ENV_FILE)
-    if not path.is_file():
-        return []
-    loaded = []
-    with open(path, "r") as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            if line.startswith("export "):
-                line = line[len("export "):]
-            key, value = line.split("=", 1)
-            key, value = key.strip(), value.strip()
-            if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
-                value = value[1:-1]
-            if key and value and key not in os.environ:
-                os.environ[key] = value
-                loaded.append(key)
-    return loaded
+# All API keys live in Demo/.env; the loader is shared with the speech backends.
+from Utils.env_config import ENV_FILE, load_env_file  # noqa: E402
 
 
 DEFAULT_MODEL = "claude-opus-5"

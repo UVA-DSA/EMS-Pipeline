@@ -33,7 +33,7 @@ try:
 except ImportError:
     from cpr_engine import CPRBroker
 
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s.%(msecs)03d %(levelname)s %(message)s", datefmt="%H:%M:%S")
 
 pcs = set()
 video_tasks = set()
@@ -1045,7 +1045,16 @@ async def websocket_handler(request):
     pc = RTCPeerConnection()
     configure_video_receiver(pc)
     pcs.add(pc)
-    logging.info("WebSocket peer connection created")
+    peer = request.remote
+    t_open = time.monotonic()
+    logging.info("WebSocket opened by %s; peer connection created", peer)
+
+    def _since_open():
+        return f"+{(time.monotonic() - t_open) * 1000:.0f} ms"
+
+    @pc.on("connectionstatechange")
+    def on_connectionstatechange():
+        logging.info("Peer %s connection state: %s (%s)", peer, pc.connectionState, _since_open())
 
     @pc.on("track")
     def on_track(track):
@@ -1085,6 +1094,7 @@ async def websocket_handler(request):
             data = json.loads(msg.data)
             msg_type = data.get("type")
             if msg_type == "offer":
+                logging.info("Offer received from %s (%s)", peer, _since_open())
                 offer = RTCSessionDescription(sdp=data["sdp"], type="offer")
                 await pc.setRemoteDescription(offer)
                 answer = await pc.createAnswer()
@@ -1092,6 +1102,7 @@ async def websocket_handler(request):
                 await ws.send_json(
                     {"type": "answer", "sdp": pc.localDescription.sdp}
                 )
+                logging.info("Answer sent to %s (%s)", peer, _since_open())
             elif msg_type == "candidate":
                 candidate = data.get("candidate")
                 if not candidate:
@@ -1106,6 +1117,7 @@ async def websocket_handler(request):
             elif msg_type == "bye":
                 break
     finally:
+        logging.info("WebSocket from %s closed (%s)", peer, _since_open())
         await pc.close()
         pcs.discard(pc)
 

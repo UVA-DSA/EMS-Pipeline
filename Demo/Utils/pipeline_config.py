@@ -50,7 +50,25 @@ length = 8000  # ms of audio context per pass (4000 was too short; 16000 re-emit
 keep_ms = 200 #audio to keep from previous step in ms
 
 # -- EMS Vision configuration ------
-vision_model_type = 'openai/clip-vit-base-patch32' 
+vision_model_type = 'openai/clip-vit-base-patch32'
+
+# Activity recognition (EMS_Vision/claude_activity.py); also switchable in the GUI:
+#   'local'  - the local model in the inference container only
+#   'cloud'  - Claude names the action from a short clip (any EMS action, incl.
+#              stroke checks, vitals, ECG); the local model is used only if
+#              Claude is unavailable. Needs ANTHROPIC_API_KEY and internet.
+#   'hybrid' - local model; Claude is asked only while the local model is unsure
+#              (score < 0.6 or no_action, which is also how actions it doesn't
+#              know look) and replaces the label when confident.
+#              ~$0.11-0.19 per 3 min of video vs ~$0.52 for 'cloud' (Opus 5.5).
+activity_backend = 'hybrid'
+
+# Claude settings (used when activity_backend is 'cloud' or 'hybrid')
+claude_activity_model = 'claude-opus-5-5'  # most accurate of the models tested on the demo runs; ~1.2 s per reply
+claude_activity_effort = 'low'
+claude_activity_frames = 3          # frames per request, spread over claude_activity_span_s, newest last
+claude_activity_span_s = 2.0
+claude_activity_budget_usd = 5.0    # per session (Start to Stop), then local only. 0 = no cap
 
 # ========EXPERIMENT CONFIGS ============================================================
 

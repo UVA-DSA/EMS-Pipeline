@@ -91,21 +91,23 @@ def _class_color(label):
 
 
 class _Field:
-    __slots__ = ("text", "confidence", "updated_at", "changed_at")
+    __slots__ = ("text", "confidence", "updated_at", "changed_at", "source")
 
-    def __init__(self, text, confidence, now):
+    def __init__(self, text, confidence, now, source=None):
         self.text, self.confidence = text, confidence
         self.updated_at = self.changed_at = now
+        self.source = source  # who produced it, e.g. "cloud" (Claude) or "local"
 
-    def merge(self, text, confidence, now):
+    def merge(self, text, confidence, now, source=None):
         if text != self.text:
             self.text = text
             self.changed_at = now
         self.confidence = confidence
         self.updated_at = now
+        self.source = source
 
     def copy(self):
-        f = _Field(self.text, self.confidence, 0.0)
+        f = _Field(self.text, self.confidence, 0.0, self.source)
         f.updated_at, f.changed_at = self.updated_at, self.changed_at
         return f
 
@@ -154,7 +156,8 @@ class VideoHud:
         """
         One video ML result: {"boxes": [(label, score, (x1, y1, x2, y2))]
         normalized, "boxes_at": time of the detection result, "action":
-        this frame's raw action feedback ("label (0.62)", "Not confident", "")}.
+        this frame's raw action feedback ("label (0.62)", "Not confident", ""),
+        "action_source": "cloud" when Claude produced it (shown on the HUD)}.
         Boxes are fed to the tracker only when a new detection result arrived.
         """
         now = time.monotonic()
@@ -165,9 +168,9 @@ class VideoHud:
                 self._tracker.update(result.get("boxes") or [], now)
         action = result.get("action")
         if action:
-            self.update_action(action)
+            self.update_action(action, result.get("action_source"))
 
-    def update_action(self, raw):
+    def update_action(self, raw, source=None):
         """
         Low-confidence actions ('Not confident') never replace the last one.
         'no_action' is shown as 'No action' but not added to the history.
@@ -179,9 +182,9 @@ class VideoHud:
         now = time.monotonic()
         with self._lock:
             if self._action is None:
-                self._action = _Field(name, confidence, now)
+                self._action = _Field(name, confidence, now, source)
             else:
-                self._action.merge(name, confidence, now)
+                self._action.merge(name, confidence, now, source)
             if hud_text.is_no_action(text):
                 return
             if not self._history or self._history[-1][1] != name:
@@ -471,7 +474,8 @@ class VideoHud:
                                  text_color=WHITE, weight=QFont.Bold, a=1.0))
         if action is not None:
             stale = now - action.updated_at > ACTION_STALE_S
-            sections.append(dict(label="ACTION", color=ORANGE, field=action, max=28, min=20,
+            sections.append(dict(label="ACTION · CLAUDE" if action.source == "cloud" else "ACTION",
+                                 color=ORANGE, field=action, max=28, min=20,
                                  text_color=SOFT_WHITE, weight=QFont.DemiBold, a=0.45 if stale else 1.0))
         if not sections:
             return

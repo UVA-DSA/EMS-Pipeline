@@ -11,6 +11,11 @@ Rates:
   - DETR object detection runs at DETR_TARGET_HZ (default 10 Hz).
   - Recent detections can correct the activity prediction (activity_context.py;
     off by default, EMS_ACTIVITY_CONTEXT=1 enables it).
+  - Cloud activity recognition (claude_activity.py): with the 'cloud' or
+    'hybrid' backend, short clips also go to Claude (one request in flight,
+    roughly one per 1-2 s; hybrid only while the local model is unsure);
+    claude_activity.choose_activity() picks what is shown. Backend from pipeline_config.activity_backend, switchable while
+    running with set_activity_backend().
 
 Signals:
   - overlayUpdated (dict)  -> VisionStreamManager.set_overlay (DirectConnection),
@@ -33,6 +38,7 @@ from IO.bbox_engine import (
 )
 from IO.feedback_engine import FeedbackPublisher, format_feedback_text
 from EMS_Vision.activity_context import ActivityContext
+from EMS_Vision import claude_activity
 from EMS_Vision.detection_filter import dedupe_detections
 from EMS_Vision import session_recorder
 
@@ -54,6 +60,12 @@ MAX_BBOXES_PER_LABEL = 2
 REQUIRE_HANDS_FOR_CHEST_COMPRESSIONS_FEEDBACK = False
 HANDS_DETECTION_LABEL = "hands"
 CHEST_COMPRESSIONS_ACTION_LABEL = "chest_compressions"
+
+
+def _config(name, default):
+    """A setting from Utils/pipeline_config.py (default if missing)."""
+    from Utils import pipeline_config
+    return getattr(pipeline_config, name, default)
 
 
 def _opencv():
@@ -90,7 +102,7 @@ class VideoMLClient(QThread):
     overlayUpdated = pyqtSignal(object)  # -> VisionStreamManager.set_overlay
     activityResult = pyqtSignal(str)     # -> connect to VisionInformation.setText
 
-    def __init__(self, ml_queue, parent=None):
+    def __init__(self, ml_queue, activity_backend=None, parent=None):
         super().__init__(parent)
         self.ml_queue = ml_queue
         self.is_running = True
@@ -111,14 +123,50 @@ class VideoMLClient(QThread):
         self._bbox_publisher = BBoxPublisher()
         self._feedback_publisher = FeedbackPublisher()
         self._context = ActivityContext()
+        self._activity_backend = "local"
+        self.set_activity_backend(activity_backend or _config("activity_backend", "local"))
+        self._cloud = None              # claude_activity.CloudActivity, created on first use
+        self._cloud_failed = None       # why it couldn't be created (e.g. no API key)
+        self._local_labels = claude_activity.LabelHistory()
+        self._last_logged_cloud_at = None
         print(f"[VideoMLClient] Initialized (activity context correction "
-              f"{'on' if self._context.enabled else 'off'})")
+              f"{'on' if self._context.enabled else 'off'}, activity backend {self._activity_backend})")
+
+    def set_activity_backend(self, backend):
+        """'local' | 'cloud' | 'hybrid' (claude_activity.ACTIVITY_BACKENDS); safe from any thread."""
+        if backend not in claude_activity.ACTIVITY_BACKENDS:
+            print(f"[VideoMLClient] Unknown activity backend {backend!r}; using 'local'")
+            backend = "local"
+        if backend != self._activity_backend:
+            print(f"[VideoMLClient] Activity backend: {backend}")
+        self._activity_backend = backend
+
+    def _cloud_activity(self):
+        """The CloudActivity, created on first use (None if it can't be: no API key)."""
+        if self._cloud is None and self._cloud_failed is None:
+            if not claude_activity.anthropic_key_available():
+                self._cloud_failed = "no ANTHROPIC_API_KEY"
+                print("[VideoMLClient] Cloud activity recognition unavailable: no ANTHROPIC_API_KEY "
+                      "in Demo/.env; showing the local model")
+                return None
+            self._cloud = claude_activity.CloudActivity(
+                model=_config("claude_activity_model", claude_activity.DEFAULT_MODEL),
+                effort=_config("claude_activity_effort", claude_activity.DEFAULT_EFFORT),
+                n_frames=_config("claude_activity_frames", claude_activity.DEFAULT_FRAMES),
+                span_s=_config("claude_activity_span_s", claude_activity.DEFAULT_SPAN_S),
+                budget_usd=_config("claude_activity_budget_usd", claude_activity.DEFAULT_BUDGET_USD),
+            )
+            print(f"[VideoMLClient] Cloud activity recognition: {self._cloud.recognizer.model}")
+        return self._cloud
 
     def stop(self):
         print("[VideoMLClient] Stopping...")
         self.is_running = False
         self.quit()
         self.wait()
+        if self._cloud is not None:
+            print(f"[VideoMLClient] {self._cloud.status()}")
+            self._cloud.close()
         self._bbox_publisher.close()
         self._feedback_publisher.close()
         print("[VideoMLClient] Stopped")
@@ -252,7 +300,8 @@ class VideoMLClient(QThread):
         _log_f.write(f"# session_start\t{time.strftime('%Y-%m-%d %H:%M:%S')}\n")
         # activity_* = what is shown (after context correction); raw_* = model output.
         _log_f.write("wall_time_s\tframe_id\tactivity_label\tactivity_score\t"
-                     "raw_label\traw_score\tcontext\tevidence\n")
+                     "raw_label\traw_score\tcontext\tevidence\t"
+                     "shown_source\tshown_label\tshown_score\tcloud_label\tcloud_conf\tcloud_age_s\n")
         print(f"[VideoMLClient] Logging activity to: {_log_path}")
         recorder = session_recorder.SessionRecorder() if session_recorder.ENABLED else None
         if recorder is not None:
@@ -373,6 +422,33 @@ class VideoMLClient(QThread):
             finally:
                 act_ms = (time.monotonic() - act_started) * 1000.0
 
+            # --- Cloud (Claude) activity recognition and what is shown ---
+            backend = self._activity_backend
+            local = activity if isinstance(activity, dict) else None
+            if local is not None:
+                self._local_labels.add(frame_wall, local.get("label"))
+            shown, cloud_res = local, None
+            cloud = self._cloud_activity() if backend != "local" else None
+            if cloud is not None:
+                # hybrid: ask Claude only while the local model is unsure (saves ~80% of calls)
+                cloud.add_frame(frame_wall, image_bytes,
+                                want=backend == "cloud" or claude_activity.hybrid_needs_cloud(local))
+                cloud_res = cloud.current(frame_wall)
+                shown = claude_activity.choose_activity(
+                    backend, local, cloud_res, cloud.available(),
+                    self._local_labels.at(cloud_res["frame_t"]) if cloud_res else None)
+                if shown is None:
+                    action_feedback = ""  # waiting for Claude: the HUD keeps the last action
+                    act_line = "waiting for cloud..."
+                elif shown.get("source") == "cloud":
+                    action_feedback = self._build_action_feedback(shown, self._bbox_boxes)
+                    act_line = f"{action_feedback or 'Not confident'}  [cloud]"
+                if cloud_res is not None:
+                    act_line += (f"\nCloud: {cloud_res['label']} {cloud_res['confidence']:.2f}, "
+                                 f"{frame_wall - cloud_res['frame_t']:.1f} s old - {cloud_res.get('evidence', '')}")
+                if local is not None and shown is not local and shown is not None and shown.get("source") == "cloud":
+                    act_line += f"\nLocal: {local.get('label')} {float(local.get('score') or 0):.2f}"
+
             # ---- Log activity to file -----------------------------------
             try:
                 _act_label = ""
@@ -389,9 +465,14 @@ class VideoMLClient(QThread):
                         _raw_score = f"{float(activity.get('raw_score') or 0):.4f}"
                         _ctx = ",".join(activity.get("context") or [])
                         _ev = ",".join(f"{k}={v}" for k, v in (activity.get("evidence") or {}).items())
+                _shown = shown if isinstance(shown, dict) else {}
+                _cloud = (f"{cloud_res['label']}\t{cloud_res['confidence']:.2f}\t"
+                          f"{frame_wall - cloud_res['frame_t']:.2f}") if cloud_res else "\t\t"
                 _log_f.write(
                     f"{time.time():.3f}\t{self._frame_id}\t{_act_label}\t{_act_score:.4f}\t"
-                    f"{_raw_label}\t{_raw_score}\t{_ctx}\t{_ev}\n"
+                    f"{_raw_label}\t{_raw_score}\t{_ctx}\t{_ev}\t"
+                    f"{_shown.get('source', '')}\t{_shown.get('label', '')}\t"
+                    f"{float(_shown.get('score') or 0):.4f}\t{_cloud}\n"
                 )
             except Exception:
                 pass
@@ -404,6 +485,7 @@ class VideoMLClient(QThread):
                 "boxes": self._overlay_boxes,
                 "boxes_at": self._boxes_at,
                 "action": action_feedback,
+                "action_source": shown.get("source") if isinstance(shown, dict) else None,
             })
             activity_text = (
                 f"[Video ML @ {time.strftime('%H:%M:%S')}]\n"
@@ -418,11 +500,17 @@ class VideoMLClient(QThread):
                 self._last_activity_emit_at = frame_started
             self._publish_action_feedback(action_feedback)
             if recorder is not None:
-                shown = None
-                if isinstance(activity, dict):
-                    shown = {k: activity.get(k) for k in ("label", "score", "context", "evidence")}
-                    shown["feedback"] = action_feedback
-                recorder.write(self._frame_id, frame_wall, image_bytes, detr_raw, act_raw, shown)
+                rec_shown = None
+                if isinstance(shown, dict):
+                    rec_shown = {k: shown.get(k) for k in ("label", "score", "context", "evidence", "source")}
+                    rec_shown["feedback"] = action_feedback
+                # Each Claude reply is recorded once, on the first frame that sees it.
+                if cloud_res is not None and cloud_res.get("received_at") != self._last_logged_cloud_at:
+                    self._last_logged_cloud_at = cloud_res.get("received_at")
+                    rec_shown = rec_shown or {}
+                    rec_shown["cloud"] = {k: cloud_res.get(k) for k in (
+                        "label", "confidence", "evidence", "frame_t", "received_at", "latency_ms", "cost_usd")}
+                recorder.write(self._frame_id, frame_wall, image_bytes, detr_raw, act_raw, rec_shown)
             total_ms = (time.monotonic() - frame_started) * 1000.0
 
             if self._frame_id % HEALTH_LOG_INTERVAL_FRAMES == 0:
@@ -436,6 +524,7 @@ class VideoMLClient(QThread):
                     f"detr={detr_ms:.1f}ms{'' if detr_ran else '(skipped)'} "
                     f"act={act_ms:.1f}ms total={total_ms:.1f}ms | "
                     f"Activity: {act_line} | Detections: {self._det_line}"
+                    + (f" | {self._cloud.status()}" if self._cloud is not None and backend != "local" else "")
                 )
                 rate_window_started = now
                 detr_runs = 0
