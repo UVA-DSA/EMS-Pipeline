@@ -168,7 +168,10 @@ class VideoHud:
             self.update_action(action)
 
     def update_action(self, raw):
-        """Low-confidence actions ('Not confident') never replace the last one."""
+        """
+        Low-confidence actions ('Not confident') never replace the last one.
+        'no_action' is shown as 'No action' but not added to the history.
+        """
         text, confidence = hud_text.parse(raw)
         if hud_text.is_non_action(text):
             return
@@ -179,6 +182,8 @@ class VideoHud:
                 self._action = _Field(name, confidence, now)
             else:
                 self._action.merge(name, confidence, now)
+            if hud_text.is_no_action(text):
+                return
             if not self._history or self._history[-1][1] != name:
                 self._history.append((time.strftime("%H:%M"), name))
 

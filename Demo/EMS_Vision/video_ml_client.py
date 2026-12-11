@@ -9,6 +9,8 @@ Rates:
     engine consumes a fixed 30-step window that was trained on 30 fps video,
     so feeding it fewer frames would change its temporal context.
   - DETR object detection runs at DETR_TARGET_HZ (default 10 Hz).
+  - Recent detections can correct the activity prediction (activity_context.py;
+    off by default, EMS_ACTIVITY_CONTEXT=1 enables it).
 
 Signals:
   - overlayUpdated (dict)  -> VisionStreamManager.set_overlay (DirectConnection),
@@ -30,7 +32,9 @@ from IO.bbox_engine import (
     normalize_bbox_label,
 )
 from IO.feedback_engine import FeedbackPublisher, format_feedback_text
+from EMS_Vision.activity_context import ActivityContext
 from EMS_Vision.detection_filter import dedupe_detections
+from EMS_Vision import session_recorder
 
 SERVER_BASE_URL = "http://localhost:8000"
 DETR_ENDPOINT = "/infer/detr"
@@ -106,7 +110,9 @@ class VideoMLClient(QThread):
         self._det_line = "none"
         self._bbox_publisher = BBoxPublisher()
         self._feedback_publisher = FeedbackPublisher()
-        print("[VideoMLClient] Initialized")
+        self._context = ActivityContext()
+        print(f"[VideoMLClient] Initialized (activity context correction "
+              f"{'on' if self._context.enabled else 'off'})")
 
     def stop(self):
         print("[VideoMLClient] Stopping...")
@@ -244,8 +250,13 @@ class VideoMLClient(QThread):
         _log_f = open(_log_path, "w", buffering=1)
         _log_f.write("# VideoMLClient activity log\n")
         _log_f.write(f"# session_start\t{time.strftime('%Y-%m-%d %H:%M:%S')}\n")
-        _log_f.write("wall_time_s\tframe_id\tactivity_label\tactivity_score\n")
+        # activity_* = what is shown (after context correction); raw_* = model output.
+        _log_f.write("wall_time_s\tframe_id\tactivity_label\tactivity_score\t"
+                     "raw_label\traw_score\tcontext\tevidence\n")
         print(f"[VideoMLClient] Logging activity to: {_log_path}")
+        recorder = session_recorder.SessionRecorder() if session_recorder.ENABLED else None
+        if recorder is not None:
+            print(f"[VideoMLClient] Recording frames and model outputs to: {recorder.dir}")
 
         session = requests.Session()
         detr_url = f"{SERVER_BASE_URL}{DETR_ENDPOINT}"
@@ -281,6 +292,9 @@ class VideoMLClient(QThread):
 
             self._frame_id += 1
             frame_started = time.monotonic()
+            frame_wall = time.time()
+            detr_raw = None
+            act_raw = None
             queue_wait_ms = (frame_started - wait_started) * 1000.0
             self._last_frame_received_at = frame_started
             act_line = "buffering..."
@@ -308,6 +322,7 @@ class VideoMLClient(QThread):
                 detr_started = time.monotonic()
                 try:
                     detr = self._post(session, detr_url, image_bytes)
+                    detr_raw = detr.get("detections", [])
                     # Drop duplicate/low-confidence boxes once, for both the
                     # GUI preview and the glasses (see detection_filter).
                     self._detections = dedupe_detections(
@@ -323,7 +338,9 @@ class VideoMLClient(QThread):
                     ]
                     det_strs = det_strs[:3]
                     self._det_line = ", ".join(det_strs) if det_strs else "none"
+                    self._context.add_detections(self._detections, frame.shape)
                 except Exception as e:
+                    self._context.add_detr_failure()
                     self._detections = []
                     self._bbox_boxes = []
                     self._det_line = f"DETR unavailable ({e})"
@@ -340,10 +357,13 @@ class VideoMLClient(QThread):
             activity = None
             try:
                 act = self._post(session, act_url, image_bytes)
-                activity = act.get("activity")
+                act_raw = act
+                activity = self._context.correct(act.get("activity"))
                 if isinstance(activity, dict):
                     action_feedback = self._build_action_feedback(activity, self._bbox_boxes)
                     act_line = action_feedback or "Not confident"
+                    if activity.get("context") and activity.get("raw_label") != activity.get("label"):
+                        act_line += f"  [model: {activity['raw_label']} {float(activity['raw_score']):.2f}]"
                 else:
                     buf = act.get("buffer_size", "?")
                     win = act.get("window_size", "?")
@@ -357,14 +377,21 @@ class VideoMLClient(QThread):
             try:
                 _act_label = ""
                 _act_score = 0.0
+                _raw_label, _raw_score, _ctx, _ev = "", "", "", ""
                 if isinstance(activity, dict):
                     _act_label = str(activity.get("label") or "").strip()
                     try:
                         _act_score = float(activity.get("score", 0))
                     except (TypeError, ValueError):
                         pass
+                    if "raw_label" in activity:
+                        _raw_label = str(activity.get("raw_label") or "")
+                        _raw_score = f"{float(activity.get('raw_score') or 0):.4f}"
+                        _ctx = ",".join(activity.get("context") or [])
+                        _ev = ",".join(f"{k}={v}" for k, v in (activity.get("evidence") or {}).items())
                 _log_f.write(
-                    f"{time.time():.3f}\t{self._frame_id}\t{_act_label}\t{_act_score:.4f}\n"
+                    f"{time.time():.3f}\t{self._frame_id}\t{_act_label}\t{_act_score:.4f}\t"
+                    f"{_raw_label}\t{_raw_score}\t{_ctx}\t{_ev}\n"
                 )
             except Exception:
                 pass
@@ -390,6 +417,12 @@ class VideoMLClient(QThread):
                 self._last_activity_text = activity_text
                 self._last_activity_emit_at = frame_started
             self._publish_action_feedback(action_feedback)
+            if recorder is not None:
+                shown = None
+                if isinstance(activity, dict):
+                    shown = {k: activity.get(k) for k in ("label", "score", "context", "evidence")}
+                    shown["feedback"] = action_feedback
+                recorder.write(self._frame_id, frame_wall, image_bytes, detr_raw, act_raw, shown)
             total_ms = (time.monotonic() - frame_started) * 1000.0
 
             if self._frame_id % HEALTH_LOG_INTERVAL_FRAMES == 0:
@@ -408,6 +441,8 @@ class VideoMLClient(QThread):
                 detr_runs = 0
 
         session.close()
+        if recorder is not None:
+            recorder.close()
         try:
             _log_f.close()
         except Exception:

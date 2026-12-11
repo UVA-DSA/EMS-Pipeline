@@ -30,7 +30,9 @@ ACTION_NAMES = {
     "place_bvm": "Place BVM",
 }
 # Labels that mean "no confident action" and must not replace the last one.
-NON_ACTIONS = {"", "not confident", "no action", "no_action", "none", "unknown", "n/a"}
+NON_ACTIONS = {"", "not confident", "none", "unknown", "n/a"}
+# The model's own "nothing happening" class: shown like an action, but kept out of the history.
+NO_ACTION_LABELS = {"no action", "no_action"}
 
 
 def parse(raw):
@@ -51,6 +53,10 @@ def parse(raw):
 def is_non_action(label):
     key = (label or "").strip().lower()
     return key in NON_ACTIONS or key.startswith("buffering") or key.startswith("unavailable")
+
+
+def is_no_action(label):
+    return (label or "").strip().lower() in NO_ACTION_LABELS
 
 
 def _sentence_case(raw):
