@@ -1,6 +1,5 @@
 import ctypes
 import os
-import re
 import subprocess
 import time
 from pathlib import Path
@@ -9,78 +8,12 @@ from Utils import pipeline_config
 from Utils.runtime_paths import demo_path
 
 
-# ---------------------------------------------------------------------------
-# Number normalization
-# Whisper output is inconsistent: "5 compressions" vs "five compressions".
-# Ground truth writes 1-9 as words and >=10 as digits, so we normalise both
-# directions to match that convention before writing to the transcript log.
-# ---------------------------------------------------------------------------
-
-_DIGIT_TO_WORD = {
-    "0": "zero", "1": "one", "2": "two", "3": "three", "4": "four",
-    "5": "five", "6": "six", "7": "seven", "8": "eight", "9": "nine",
-}
-
-_WORD_TO_DIGIT = {v: k for k, v in _DIGIT_TO_WORD.items()}
-# Also handle ordinals that Whisper sometimes emits
-_ORDINAL_TO_DIGIT = {
-    "first": "1", "second": "2", "third": "3", "fourth": "4", "fifth": "5",
-    "sixth": "6", "seventh": "7", "eighth": "8", "ninth": "9",
-}
-
-def _normalize_numbers(text: str) -> str:
-    """
-    Normalise number tokens in *text* to match ground-truth conventions:
-      • Standalone digit 0-9  →  word  ("5" → "five")
-      • Spoken word for 0-9  →  word  (already correct; kept for safety)
-      • Digit ≥ 10           →  kept as digit  ("30" → "30")
-      • Ordinals first-ninth →  digit ("third" → "3")
-    Punctuation attached to a token is preserved ("five," stays "five,").
-    """
-    tokens = text.split()
-    result = []
-    for token in tokens:
-        # Strip leading/trailing punctuation for lookup, preserve it
-        stripped = token.strip(".,!?;:\"'")
-        punct_lead = token[: len(token) - len(token.lstrip(".,!?;:\"'"))]
-        punct_trail = token[len(stripped) + len(punct_lead):]
-
-        lower = stripped.lower()
-
-        if re.fullmatch(r'\d+', stripped):
-            n = int(stripped)
-            if n <= 9:
-                # Single digit → word
-                replacement = _DIGIT_TO_WORD[stripped]
-            else:
-                # ≥ 10 → keep as digit
-                replacement = stripped
-        elif lower in _WORD_TO_DIGIT:
-            # Already a word for 0-9 — keep it (ground truth uses words)
-            replacement = lower
-        elif lower in _ORDINAL_TO_DIGIT:
-            # "third" → "3"
-            replacement = _ORDINAL_TO_DIGIT[lower]
-        else:
-            replacement = stripped  # unchanged
-
-        # Re-attach punctuation, preserving original capitalisation for non-number words
-        if replacement == stripped.lower() and not replacement.isdigit():
-            # Preserve original capitalisation — guard against empty stripped
-            # (happens when a token is entirely punctuation e.g. "--" or "...")
-            if stripped and replacement and stripped[0].isupper() and len(stripped) > 1:
-                replacement = replacement[0].upper() + replacement[1:]
-        result.append(punct_lead + replacement + punct_trail)
-
-    return " ".join(result)
-
-
-def _fmt_timestamp(seconds: float) -> str:
-    """Format seconds as MM:SS.mmm to match ground-truth Start/End fields."""
-    seconds = max(0.0, seconds)
-    minutes = int(seconds // 60)
-    secs    = seconds - minutes * 60
-    return f"{minutes:02d}:{secs:06.3f}"
+# Number normalization, timestamps and the session transcript log are shared
+# with the Google backend so both produce identical output downstream.
+from EMS_Speech.transcript_utils import (
+    TranscriptLog,
+    normalize_numbers as _normalize_numbers,
+)
 
 
 def _resolve_int_env(var_names, default_value):
@@ -255,14 +188,8 @@ def whisper_speech_process(audio_ml_pipe, transcript_fifo, transcript_queue, run
         # Open timestamped transcript log.
         # Format per line:  <MM:SS.mmm>\t<normalized_text>
         # matching the MM:SS.mmm convention used in the ground-truth JSON.
-        _log_dir = "/tmp/ems_session_logs"
-        os.makedirs(_log_dir, exist_ok=True)
-        _session_ts = time.strftime('%Y%m%d_%H%M%S')
-        _transcript_path = f"{_log_dir}/transcript_{_session_ts}.tsv"
-        _transcript_log = open(_transcript_path, "w", buffering=1)
-        # TSV header matches ground-truth field names for easy comparison
-        _transcript_log.write("start\tend\tutterance\n")
-        print(f"[WhisperProcess] Logging timestamped transcript to: {_transcript_path}")
+        _transcript_log = TranscriptLog()
+        print(f"[WhisperProcess] Logging timestamped transcript to: {_transcript_log.path}")
 
         # egosim_stream emits one segment per step window.  We record the
         # wall-clock interval [t_line_start, t_line_end] for each segment,
@@ -324,14 +251,11 @@ def whisper_speech_process(audio_ml_pipe, transcript_fifo, transcript_queue, run
                     t_prev_line = t_line
                     continue
 
-                t0_str = _fmt_timestamp(t0_s)
-                t1_str = _fmt_timestamp(t1_s)
-
                 # Normalize number tokens to match ground-truth convention
                 normalized = _normalize_numbers(text_part)
 
                 # Write TSV line: start\tend\tutterance
-                _transcript_log.write(f"{t0_str}\t{t1_str}\t{normalized}\n")
+                _transcript_log.write(t0_s, t1_s, normalized)
 
                 t_prev_line = t_line
 

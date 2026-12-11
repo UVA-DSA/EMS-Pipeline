@@ -46,7 +46,11 @@ from Utils.DSP.amplitude import Amplitude
 # from EMS_Agent.Interface import EMSTinyBERTSystem
 
 from EMS_Agent.protocol_manager import ProtocolManager
-from EMS_Speech.EMS_GSpeech.stream_manager import GoogleSpeechStreamManager
+from EMS_Speech.EMS_GSpeech.stream_manager import (
+    GoogleSpeechStreamManager,
+    configure_credentials as configure_google_credentials,
+    credentials_available as google_credentials_available,
+)
 from EMS_Speech.EMS_Whisper.stream_manager import SpeechProcessManager
 from GUI.imu_stream import IMUStreamManager
 from GUI.inference_server import InferenceServerMonitor
@@ -448,7 +452,12 @@ class MainWindow(QWidget):
         # ---- speech model ----
         speech_card = Card("Speech Recognition")
         self.GoogleSpeechRadioButton = QRadioButton("Google Speech (Cloud)", self)
-        self.GoogleSpeechRadioButton.setEnabled(True)
+        self.GoogleSpeechRadioButton.setEnabled(google_credentials_available())
+        if not google_credentials_available():
+            self.GoogleSpeechRadioButton.setToolTip(
+                "No Google credentials: put the service-account key at "
+                "Demo/EMS_Speech/EMS_GSpeech/service-account.json"
+            )
         self.GoogleSpeechRadioButton.setChecked(False)
         self.GoogleSpeechRadioButton.toggled.connect(self.on_speech_mode_changed)
         speech_card.addWidget(self.GoogleSpeechRadioButton)
@@ -1275,7 +1284,19 @@ class MainWindow(QWidget):
 
         self.SpeechProcess.transcript_ready.connect(self.update_transcript_widget)
         self.SpeechProcess.whisper_ready.connect(self.on_whisper_ready)
+        status_signal = getattr(self.SpeechProcess, "status_message", None)
+        if status_signal is not None:
+            status_signal.connect(self.on_speech_status)
         self.SpeechProcess.start()
+
+    @pyqtSlot(str)
+    def on_speech_status(self, message):
+        """Status/errors from the speech backend (e.g. Google connection problems)."""
+        self.UpdateMsgBox([message])
+
+    def _google_speech_allowed(self):
+        """Google Speech can be selected only with internet and credentials."""
+        return self.internet_available and google_credentials_available()
 
     @pyqtSlot(bool)
     def on_speech_mode_changed(self, checked):
@@ -1352,7 +1373,7 @@ class MainWindow(QWidget):
                 self.StartButton.setEnabled(True)
                 self.StopButton.setEnabled(False)
                 self.DataSourceBox.setEnabled(True)
-                self.GoogleSpeechRadioButton.setEnabled(self.internet_available)
+                self.GoogleSpeechRadioButton.setEnabled(self._google_speech_allowed())
                 self.MLSpeechRadioButton.setEnabled(True)
                 self.srt_client = None
                 return
@@ -1365,7 +1386,7 @@ class MainWindow(QWidget):
                 self.StartButton.setEnabled(True)
                 self.StopButton.setEnabled(False)
                 self.DataSourceBox.setEnabled(True)
-                self.GoogleSpeechRadioButton.setEnabled(self.internet_available)
+                self.GoogleSpeechRadioButton.setEnabled(self._google_speech_allowed())
                 self.MLSpeechRadioButton.setEnabled(True)
                 return
 
@@ -1379,7 +1400,7 @@ class MainWindow(QWidget):
                 self.StartButton.setEnabled(True)
                 self.StopButton.setEnabled(False)
                 self.DataSourceBox.setEnabled(True)
-                self.GoogleSpeechRadioButton.setEnabled(self.internet_available)
+                self.GoogleSpeechRadioButton.setEnabled(self._google_speech_allowed())
                 self.MLSpeechRadioButton.setEnabled(True)
                 return
             if not csv_path:
@@ -1387,7 +1408,7 @@ class MainWindow(QWidget):
                 self.StartButton.setEnabled(True)
                 self.StopButton.setEnabled(False)
                 self.DataSourceBox.setEnabled(True)
-                self.GoogleSpeechRadioButton.setEnabled(self.internet_available)
+                self.GoogleSpeechRadioButton.setEnabled(self._google_speech_allowed())
                 self.MLSpeechRadioButton.setEnabled(True)
                 return
 
@@ -1414,7 +1435,7 @@ class MainWindow(QWidget):
                 self.StartButton.setEnabled(True)
                 self.StopButton.setEnabled(False)
                 self.DataSourceBox.setEnabled(True)
-                self.GoogleSpeechRadioButton.setEnabled(self.internet_available)
+                self.GoogleSpeechRadioButton.setEnabled(self._google_speech_allowed())
                 self.MLSpeechRadioButton.setEnabled(True)
                 self.srt_client = None
                 return
@@ -1694,7 +1715,7 @@ class MainWindow(QWidget):
             if changed:
                 self.InternetAvailLabel.set_state("Internet available", "good")
                 if not self.StopButton.isEnabled():
-                    self.GoogleSpeechRadioButton.setEnabled(True)
+                    self.GoogleSpeechRadioButton.setEnabled(self._google_speech_allowed())
         else:
             if changed:
                 self.InternetAvailLabel.set_state("No internet", "bad")
@@ -2079,7 +2100,7 @@ class MainWindow(QWidget):
         self.StartButton.setEnabled(True)
         self.StopButton.setEnabled(False)
         self.DataSourceBox.setEnabled(True)
-        self.GoogleSpeechRadioButton.setEnabled(self.internet_available)
+        self.GoogleSpeechRadioButton.setEnabled(self._google_speech_allowed())
         self.MLSpeechRadioButton.setEnabled(True)
         self._set_running(False)
 
@@ -2360,13 +2381,14 @@ def get_resolution_multiple_screens():
     # now choose one
 
 def _configure_google_credentials():
-    if os.environ.get("GOOGLE_APPLICATION_CREDENTIALS"):
-        return
-
-    for candidate in (demo_path("service-account.json"),):
-        if candidate.exists():
-            os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = str(candidate)
-            return
+    credentials = configure_google_credentials()
+    if credentials:
+        print(f"[GUI] Google Speech credentials: {credentials}")
+    else:
+        print(
+            "[GUI] No Google Speech credentials found "
+            "(Demo/EMS_Speech/EMS_GSpeech/service-account.json); Google Speech disabled"
+        )
 
 
 def configure_runtime(argv=None):
