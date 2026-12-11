@@ -6,7 +6,12 @@ ENV BACKEND=detr-trt
 ENV ENGINE_PATH=/workspace/EgoEMS/Tools/inference/checkpoints/ems_finetuned_detr_trt.ts
 # Activity model: cardiac_v2 (CLIP ViT-B/32 features at 10 Hz, 3 s window, 3-head ensemble, 12 classes).
 # Roll back to v1 (ResNet50, every frame) by overriding the ACTIVITY_* variables - see README.
-ENV ACTIVITY_ENGINE_PATH=/workspace/EgoEMS/Tools/inference/checkpoints/mtrsap_cardiac_v2_ensemble_trt.ts
+# ACTIVITY_ENGINE_FILE picks the cardiac_v2 heads engine from checkpoints/ (same inputs/classes):
+#   mtrsap_cardiac_v2_ensemble_trt.ts     -> :cardiac_v2     (GoPro-trained heads)
+#   mtrsap_cardiac_v2_ft_ensemble_trt.ts  -> :cardiac_v2_ft  (heads fine-tuned on the smart-glasses demo)
+# A new engine file must also be whitelisted in Tools/EMS_Vision/.dockerignore.
+ARG ACTIVITY_ENGINE_FILE=mtrsap_cardiac_v2_ensemble_trt.ts
+ENV ACTIVITY_ENGINE_PATH=/workspace/EgoEMS/Tools/inference/checkpoints/${ACTIVITY_ENGINE_FILE}
 ENV ACTIVITY_FEATURE_ENGINE_PATH=/workspace/EgoEMS/Tools/inference/checkpoints/clip_vitb32_visual_trt.ts
 ENV ACTIVITY_CLASS_MAP_PATH=/workspace/EgoEMS/Tools/inference/conversion/cardiac_v2_class_mapping.json
 ENV ACTIVITY_FEATURE_TYPE=clip
@@ -37,7 +42,7 @@ COPY checkpoints/mtrsap_30frames_window_resnet_trt.ts /workspace/EgoEMS/Tools/in
 COPY checkpoints/resnet50_feature_extractor_trt.ts /workspace/EgoEMS/Tools/inference/checkpoints/resnet50_feature_extractor_trt.ts
 COPY conversion/action_class_mapping.json /workspace/EgoEMS/Tools/inference/conversion/action_class_mapping.json
 COPY checkpoints/clip_vitb32_visual_trt.ts /workspace/EgoEMS/Tools/inference/checkpoints/clip_vitb32_visual_trt.ts
-COPY checkpoints/mtrsap_cardiac_v2_ensemble_trt.ts /workspace/EgoEMS/Tools/inference/checkpoints/mtrsap_cardiac_v2_ensemble_trt.ts
+COPY checkpoints/${ACTIVITY_ENGINE_FILE} /workspace/EgoEMS/Tools/inference/checkpoints/${ACTIVITY_ENGINE_FILE}
 COPY conversion/cardiac_v2_class_mapping.json /workspace/EgoEMS/Tools/inference/conversion/cardiac_v2_class_mapping.json
 COPY servers/container_inference_server.py /workspace/EgoEMS/Tools/inference/servers/container_inference_server.py
 COPY servers/container_inference /workspace/EgoEMS/Tools/inference/servers/container_inference

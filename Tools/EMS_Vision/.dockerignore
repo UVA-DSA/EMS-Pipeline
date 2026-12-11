@@ -4,8 +4,12 @@
 !checkpoints/ems_finetuned_detr_trt.ts
 !checkpoints/mtrsap_30frames_window_resnet_trt.ts
 !checkpoints/resnet50_feature_extractor_trt.ts
+!checkpoints/clip_vitb32_visual_trt.ts
+!checkpoints/mtrsap_cardiac_v2_ensemble_trt.ts
+!checkpoints/mtrsap_cardiac_v2_ft_ensemble_trt.ts
 !conversion
 !conversion/action_class_mapping.json
+!conversion/cardiac_v2_class_mapping.json
 !servers
 !servers/Dockerfile
 !servers/start_inference_server.sh

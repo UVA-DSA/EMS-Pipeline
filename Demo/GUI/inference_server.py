@@ -32,7 +32,10 @@ from PyQt5.QtCore import QThread, pyqtSignal
 
 from EMS_Vision.video_ml_client import SERVER_BASE_URL
 
-IMAGE = os.environ.get("EMS_INFERENCE_IMAGE", "keshara2032/egoems-inference-server:latest")
+# cardiac_v2_ft: CLIP activity model (12 classes) with heads fine-tuned on the
+# smart-glasses demo recordings. :cardiac_v2 is the GoPro-trained version (run it with
+# EMS_ACTIVITY_CONTEXT=1, the correction was tuned for it); :latest / :v1 is the older ResNet50 model.
+IMAGE = os.environ.get("EMS_INFERENCE_IMAGE", "keshara2032/egoems-inference-server:cardiac_v2_ft")
 CONTAINER = os.environ.get("EMS_INFERENCE_CONTAINER", "egoems-inference-server")
 AUTOSTART = os.environ.get("EMS_INFERENCE_AUTOSTART", "1") != "0"
 PORT = urlparse(SERVER_BASE_URL).port or 8000

@@ -279,8 +279,31 @@ docker run --gpus all --rm -d --name egoems-inference-server -p 8000:8000 keshar
 ```
 
 The build still needs the DETR engine and the v1 activity engines in `checkpoints/` (kept for rollback).
-The demo GUI starts this image with no extra settings, so the cardiac_v2 defaults apply.
-To build under another tag, set `EMS_INFERENCE_IMAGE` for the GUI.
+The demo GUI starts `:cardiac_v2_ft` (next section) by default. To use another tag, set `EMS_INFERENCE_IMAGE` for the GUI.
+
+### cardiac_v2_ft: heads fine-tuned on the smart-glasses demo (GUI default)
+
+This is the same model with only new head weights. It was fine-tuned on the 11 labelled demo recordings in
+`~/ems_recordings` (see the README there). The CLIP engine is shared, so only the ensemble engine
+is rebuilt:
+
+```bash
+# bundle -> Tools/EMS_Vision/checkpoints/cardiac_v2_ft/ ; inside the NGC container as in step 2:
+python conversion/MTRSAP_ensemble_to_tensorRT.py \
+    --heads checkpoints/cardiac_v2_ft/mtrsap_cardiac_v2/heads/head_seed{0,1,2}.pt \
+    --output checkpoints/mtrsap_cardiac_v2_ft_ensemble_trt.ts
+python conversion/verify_cardiac_v2_engines.py --bundle checkpoints/cardiac_v2_ft \
+    --activity-engine checkpoints/mtrsap_cardiac_v2_ft_ensemble_trt.ts     # ALL CHECKS PASSED
+# on the host:
+docker build -f Tools/EMS_Vision/servers/Dockerfile \
+    --build-arg ACTIVITY_ENGINE_FILE=mtrsap_cardiac_v2_ft_ensemble_trt.ts \
+    -t keshara2032/egoems-inference-server:cardiac_v2_ft Tools/EMS_Vision
+```
+
+To go back to the GoPro-trained heads, run the GUI with
+`EMS_INFERENCE_IMAGE=keshara2032/egoems-inference-server:cardiac_v2 EMS_ACTIVITY_CONTEXT=1`.
+The DETR context correction (`Demo/EMS_Vision/activity_context.py`) helps those heads, but it lowers
+the fine-tuned heads' accuracy, so it is off by default.
 
 ### Roll back to the v1 activity model
 
