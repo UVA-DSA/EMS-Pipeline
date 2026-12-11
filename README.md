@@ -303,12 +303,20 @@ For lower transcription latency at the cost of slightly less context, try `step=
 
 #### Claude API (default, `protocol_backend = 'claude'`)
 
-Uses Claude Opus 5 with thinking turned off (for latency), via `Demo/EMS_Agent/claude_protocol_predictor.py`. It picks from the same 43 protocol labels as the TinyBERT model. Set your API key in the conda environment once (it is read from `ANTHROPIC_API_KEY`; don't put it in the repository):
+Uses Claude Opus 5 with thinking turned off (for latency), via `Demo/EMS_Agent/claude_protocol_predictor.py`. It picks from the same 43 protocol labels as the TinyBERT model. Put your API key in `Demo/.env`, which `Demo/.gitignore` keeps out of git:
 
 ```bash
-conda env config vars set ANTHROPIC_API_KEY=sk-ant-...
-conda deactivate && conda activate demo_ems
+cd Demo
+cp .env.example .env
 ```
+
+Then edit `Demo/.env` and fill in the key:
+
+```
+ANTHROPIC_API_KEY=sk-ant-...
+```
+
+An `ANTHROPIC_API_KEY` already set in the shell environment takes precedence over the file.
 
 Test it on its own from `Demo/`:
 

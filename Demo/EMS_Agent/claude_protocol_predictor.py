@@ -23,8 +23,10 @@ Latency choices:
   * The system prompt (instructions + protocol list) never changes, so it is
     prompt-cached; each call only pays full price for the transcript.
 
-Credentials: the client reads ANTHROPIC_API_KEY from the environment (or an
-`ant auth login` profile). No key is stored in this repository.
+Credentials: put the key in Demo/.env (copy Demo/.env.example; Demo/.gitignore
+keeps .env out of git):
+    ANTHROPIC_API_KEY=sk-ant-...
+A key already set in the shell environment takes precedence over the file.
 
 Quick test from the Demo/ folder:
     python -m EMS_Agent.claude_protocol_predictor "58 year old male, crushing chest pain radiating to the left arm"
@@ -34,10 +36,44 @@ model's dependencies when it uses Claude.
 """
 
 import json
+import os
 import time
 from pathlib import Path
 
 import anthropic
+
+
+# Demo/.env (this file is Demo/EMS_Agent/claude_protocol_predictor.py)
+ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
+
+
+def load_env_file(path=None):
+    """
+    Read KEY=VALUE lines from a .env file (default: Demo/.env) into os.environ.
+
+    Blank lines and # comments are skipped, an `export ` prefix and quotes
+    around the value are allowed. Variables already set in the environment
+    are left alone. Returns the names that were set from the file.
+    """
+    path = Path(path or ENV_FILE)
+    if not path.is_file():
+        return []
+    loaded = []
+    with open(path, "r") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            if line.startswith("export "):
+                line = line[len("export "):]
+            key, value = line.split("=", 1)
+            key, value = key.strip(), value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+                value = value[1:-1]
+            if key and value and key not in os.environ:
+                os.environ[key] = value
+                loaded.append(key)
+    return loaded
 
 
 DEFAULT_MODEL = "claude-opus-5"
@@ -206,8 +242,14 @@ class ClaudeProtocolPredictor:
                  client=None):
         self.model = model
         self.effort = effort
-        # Reads ANTHROPIC_API_KEY (or an `ant auth login` profile) from the environment.
-        self.client = client or anthropic.Anthropic(timeout=timeout_s, max_retries=max_retries)
+        if client is None:
+            if "ANTHROPIC_API_KEY" in load_env_file():
+                print(f"[ClaudeProtocol] Using ANTHROPIC_API_KEY from {ENV_FILE}")
+            elif not os.environ.get("ANTHROPIC_API_KEY"):
+                print(f"[ClaudeProtocol] ANTHROPIC_API_KEY is not set: add it to {ENV_FILE} "
+                      f"(see .env.example next to it)")
+            client = anthropic.Anthropic(timeout=timeout_s, max_retries=max_retries)
+        self.client = client
         self._system = [{
             "type": "text",
             "text": build_system_prompt(),
@@ -241,8 +283,8 @@ class ClaudeProtocolPredictor:
                 fallbacks="default",
             )
         except anthropic.AuthenticationError:
-            print("[ClaudeProtocol] Authentication failed: set ANTHROPIC_API_KEY "
-                  "(or run `ant auth login`) before starting the pipeline")
+            print(f"[ClaudeProtocol] Authentication failed: check ANTHROPIC_API_KEY in {ENV_FILE} "
+                  f"(a key set in the shell environment overrides the file)")
             return []
         except anthropic.RateLimitError:
             print("[ClaudeProtocol] Rate limited after retries; skipping this update")
