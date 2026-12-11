@@ -79,6 +79,8 @@ def main() -> None:
     trt_module = torch_tensorrt.compile(
         traced, ir="ts", inputs=[torch_tensorrt.Input(shape=(1, args.seq_len, feat_dim), dtype=torch.float32)],
         enabled_precisions=precisions,
+        # nn.MultiheadAttention traces with int64/float64 constants that TRT can't freeze otherwise
+        truncate_long_and_double=True,
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     torch.jit.save(trt_module, str(args.output))

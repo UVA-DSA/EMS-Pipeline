@@ -38,6 +38,8 @@ class ActivityPrediction:
     score: float
     window_size: int
     feature_dim: int
+    # Full class distribution {label: probability}, for client-side context correction.
+    probs: Optional[Dict[str, float]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

@@ -59,6 +59,11 @@ def load_class_names(class_map_path: Path, num_classes: int) -> List[str]:
     return labels
 
 
+def _probs_by_label(labels: List[str], probabilities: torch.Tensor) -> Dict[str, float]:
+    """One window's class distribution as {label: probability}, rounded for compact JSON."""
+    return {label: round(float(p), 5) for label, p in zip(labels, probabilities.detach().cpu().tolist())}
+
+
 def adjust_seq_len(features: torch.Tensor, target_seq_len: int) -> torch.Tensor:
     current_seq_len = int(features.shape[1])
     if current_seq_len == target_seq_len:
@@ -492,6 +497,7 @@ class MTRSAPTensorRTBackend:
             score=float(score.item()),
             window_size=self._window_size,
             feature_dim=self._feature_extractor.output_dim,
+            probs=_probs_by_label(labels, probabilities[0]),
         )
 
         result = ActivityInferenceResult(
@@ -550,6 +556,7 @@ class MTRSAPTensorRTBackend:
             score=float(score.item()),
             window_size=self._window_size,
             feature_dim=self._feature_extractor.output_dim,
+            probs=_probs_by_label(labels, probabilities[0]),
         )
         return prediction, inference_ms
 
