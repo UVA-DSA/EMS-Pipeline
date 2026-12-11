@@ -241,7 +241,8 @@ pip install \
   qrcode[pil] \
   pygame \
   jiwer scikit-learn \
-  sentence-transformers
+  sentence-transformers \
+  anthropic
 ```
 
 ### 5. Build the Whisper Streaming Binary
@@ -298,6 +299,27 @@ For lower transcription latency at the cost of slightly less context, try `step=
 
 ### 6. Protocol Prediction Model
 
+`protocol_backend` in `Demo/Utils/pipeline_config.py` picks the protocol predictor. Both return the top-3 protocols with a confidence each; the GUI shows all three, and the HUD and smart glasses show the top one.
+
+#### Claude API (default, `protocol_backend = 'claude'`)
+
+Uses Claude Opus 5 with thinking turned off (for latency), via `Demo/EMS_Agent/claude_protocol_predictor.py`. It picks from the same 43 protocol labels as the TinyBERT model. Set your API key in the conda environment once (it is read from `ANTHROPIC_API_KEY`; don't put it in the repository):
+
+```bash
+conda env config vars set ANTHROPIC_API_KEY=sk-ant-...
+conda deactivate && conda activate demo_ems
+```
+
+Test it on its own from `Demo/`:
+
+```bash
+python -m EMS_Agent.claude_protocol_predictor "58 year old male with crushing chest pain radiating to the left arm"
+```
+
+Model, effort and request timeout are set by the `claude_protocol_*` options in `pipeline_config.py`.
+
+#### Local TinyBERT model (`protocol_backend = 'tinybert'`)
+
 Download the TinyBERT protocol prediction model from [Google Drive](https://drive.google.com/drive/folders/1y4Ko6iSr5zkmYbm2llNQq7cwL-cu6Qi3?usp=sharing).
 
 Place the model at:
@@ -305,8 +327,6 @@ Place the model at:
 ```
 Demo/EMS_Agent/Interface/models/DKEC-TinyClinicalBERT/model.pt
 ```
-
-This model is required for protocol prediction in the desktop demo.
 
 ### 7. Vision Inference Server (Docker)
 

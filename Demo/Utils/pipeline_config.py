@@ -18,6 +18,17 @@ speech_model = 'whisper'
 conformer_model_type = 'h5'  # for base model
 
 # -- EMS Agent configuration ------
+# Which protocol predictor the pipeline runs:
+#   'claude'   - Claude API (EMS_Agent/claude_protocol_predictor.py); needs ANTHROPIC_API_KEY
+#   'tinybert' - local EMSTinyBERT model (settings below)
+protocol_backend = 'claude'
+
+# Claude settings (used when protocol_backend == 'claude')
+claude_protocol_model = 'claude-opus-5'  # thinking is turned off for latency; Opus 5.5 cannot turn it off
+claude_protocol_effort = 'low'           # 'low' | 'medium' | 'high' (with thinking off, no higher)
+claude_protocol_timeout_s = 8.0          # give up on a request after this long
+
+# EMSTinyBERT settings (used when protocol_backend == 'tinybert')
 protocol_model_device = 'cuda' # 'cuda' or 'cpu'
 protocol_model_type = 'DKEC-TinyClinicalBERT' # CognitiveEMS
 # # EMSAssist
